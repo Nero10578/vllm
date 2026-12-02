@@ -11,11 +11,15 @@ TTFT ≈ prefill + one decode step.
 ./bench/bench_prefill.py --model Gemma-4-31B-it --prompt-lens 512,2048,8192
 ```
 
-| prompt tokens | TTFT | prefill |
-|---|---|---|
-| 597   | 165 ms  | 3.6 k tok/s |
-| 2132  | 636 ms  | 3.35 k tok/s |
-| 8235  | 2448 ms | 3.36 k tok/s |
+| prompt tokens | TTFT before | TTFT after GEMM-config fix | prefill |
+|---|---|---|---|
+| 598   | 165.0 ms | **153.8 ms** | 3.62 -> 3.89 k tok/s (+7.4%) |
+| 2131  | 636.4 ms | **599.3 ms** | 3.35 -> 3.56 k tok/s (+6.2%) |
+| 8233  | 2448.4 ms | **2301.1 ms** | 3.36 -> 3.58 k tok/s (+6.4%) |
+
+(The "after" column is the fix described under "Prefill GEMM configs" below.
+Decode is unchanged: 35.39 tok/s / 28.93 ms ITL at 1 request, 574 tok/s
+aggregate at 16.)
 
 Throughput is flat with length → prefill is a steady-state per-token cost, not
 a latency/setup artifact. `--max-num-batched-tokens` 2048 vs 4096 changes
@@ -38,6 +42,15 @@ nothing either — so chunking and attention are *not* where prefill time goes.
 GB/s; `NCCL_PROTO` Simple 13.0, LL128 13.1, LL 1.0; `NCCL_ALGO` Ring 13.0,
 Tree 9.3. P2P is direct (`isAllDirectP2p 1`, `via P2P/IPC`, ring nChannels=1),
 so this is the PCIe 4.0 link doing all-reduce at ~62% of raw x16 bandwidth.
+
+### Prefill GEMM configs: the first ~6% was a config-selection bug
+`get_w8a8_block_fp8_configs()` returns the tuned table and the caller picks
+`min(keys, key=|x-M|)`. The tables only carried decode keys (16, 24, 32, 48,
+64), so **every prefill GEMM ran with the M=64 decode tile** (e.g.
+`BLOCK_SIZE_N=64` for `10752x5376`, `BLOCK_SIZE_M=32` for `5376x5376`).
+Adding M=128..2048 entries is worth 1.25-1.40x on the two worst shapes and
+6.2-6.4% end to end, and the outputs are bit-identical to the old configs
+(0 differing elements over 52M values), so greedy output cannot shift.
 
 ### FP8 GEMM is already near matrix-core peak
 `N=10752,K=5376,M=2048` runs at **167 TFLOPS** per GPU; 64 CU @ 2.35 GHz gives
@@ -83,13 +96,17 @@ Conclusion: no instruction-level gap. The remaining prefill cost is
 
 ## Ranked opportunities
 
+0. **Done**: prefill GEMM config table extended to M=128..2048 for
+   `10752x5376`, `5376x5376`, `4096x5376`, `5376x2048` (+6.2-6.4% prefill,
+   decode untouched).
 1. **Overlap the all-reduce with compute** (31% of prefill, ~20% of decode
    step). Needs either a 4-rank one-shot all-reduce (`RadianceAllreduce` only
    implements 2 ranks) or DBO, which is currently rejected for LoRA. Expected:
    prefill +20-30%, decode +10-15%.
-2. **Tuned prefill GEMM entries** (2-3% of prefill): run
-   `tune_fp8_prefill.py`, merge M>=128 into the `N=..,K=..,device_name=AMD_Radeon_R9700,...`
-   configs, verify greedy output is unchanged.
+2. **Remaining GEMM shapes without a config file** (`2048x5376` q, `1024x5376`
+   k, `512x5376` full-k) still use the in-code default: worth another ~0.5% of
+   prefill, but a new file would also change decode (M<=64) unless decode keys
+   are tuned too.
 3. **Explain the residual ~165 ms**: the most likely remaining causes are
    kernel-launch/dispatch gaps (~720 launches per chunk) and cold clock ramps;
    a `rocprofv3` attach would settle it, but `perf_event_paranoid=4` blocks it
