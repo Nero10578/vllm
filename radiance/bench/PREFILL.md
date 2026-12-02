@@ -1,0 +1,104 @@
+# Prefill (input-side) investigation — 4x R9700 (gfx1201), TP=4
+
+Model: `gemma-4-31B-it-FP8-block` (dense, 60 layers = 50 sliding + 10 full,
+hidden 5376, inter 21504, 32 heads, bf16 KV cache, block-FP8 128x128 weights).
+All numbers are cold-cache (unique nonce per request) with `max_tokens=1`, so
+TTFT ≈ prefill + one decode step.
+
+## Baseline
+
+```
+./bench/bench_prefill.py --model Gemma-4-31B-it --prompt-lens 512,2048,8192
+```
+
+| prompt tokens | TTFT | prefill |
+|---|---|---|
+| 597   | 165 ms  | 3.6 k tok/s |
+| 2132  | 636 ms  | 3.35 k tok/s |
+| 8235  | 2448 ms | 3.36 k tok/s |
+
+Throughput is flat with length → prefill is a steady-state per-token cost, not
+a latency/setup artifact. `--max-num-batched-tokens` 2048 vs 4096 changes
+nothing (3.35 vs 3.32 k tok/s), and the attention backend
+(`TRITON_ATTN` sliding + `ROCM_AITER_UNIFIED_ATTN` full vs all-AITER) changes
+nothing either — so chunking and attention are *not* where prefill time goes.
+
+## Where the time goes (per 2048-token chunk, 636 ms)
+
+| component | time | share | evidence |
+|---|---|---|---|
+| TP all-reduce (120 calls) | ~200 ms | 31% | `bench_ar.py`: [2048,5376] bf16 = 21 MiB → 1.67 ms @ 13.1 GB/s; 2 RowParallelLinear/layer x 60 layers |
+| FP8 block GEMM | ~190 ms | 30% | `tune_fp8_prefill.py` at M=2048, summed over the 7 per-rank shapes x 60 layers |
+| elementwise / RMSNorm / activation quant | ~50 ms | 8% | per-layer byte counts at ~640 GB/s |
+| attention (50 sliding + 10 full) | < 20 ms | 3% | backend swap is within noise |
+| unattributed (launch gaps, cold clocks, dispatch) | ~165 ms | 26% | residual |
+
+### All-reduce is at the RCCL ceiling
+13.1 GB/s, and no knob moves it: `NCCL_MIN_NCHANNELS` 1/2/4/8/16/32 → 13.0-13.3
+GB/s; `NCCL_PROTO` Simple 13.0, LL128 13.1, LL 1.0; `NCCL_ALGO` Ring 13.0,
+Tree 9.3. P2P is direct (`isAllDirectP2p 1`, `via P2P/IPC`, ring nChannels=1),
+so this is the PCIe 4.0 link doing all-reduce at ~62% of raw x16 bandwidth.
+
+### FP8 GEMM is already near matrix-core peak
+`N=10752,K=5376,M=2048` runs at **167 TFLOPS** per GPU; 64 CU @ 2.35 GHz gives
+~154 TFLOPS nominal FP8. So the default config is not leaving much on the
+table at prefill-sized M; re-tuning buys 1.02-1.27x per shape (see below), i.e.
+~6-9% of GEMM time = **2-3% of prefill**.
+
+Tuned candidates at M=2048 (default → best, µs):
+
+| shape | default | best | gain | config |
+|---|---|---|---|---|
+| 5376x5376 (down) | 808 | 758 | 1.07x | 64/256/128, GSM 8, warps 8, stages 2 |
+| 2048x5376 (q) | 333 | 305 | 1.09x | 64/256/128, GSM 8, w8, s2 |
+| 5376x2048 (o) | 307 | 300 | 1.02x | 64/256/128, GSM 8, w8, s2 |
+| 4096x5376 (full q) | 635 | 595 | 1.07x | 64/256/128, GSM 8, w8, s2 |
+| 5376x4096 (full o) | 790 | 623 | 1.27x | 64/128/128, GSM 8, w8, s2 |
+| 1024x5376 (sliding k) | 183 | 149 | 1.23x | 64/128/128, GSM 1, w8, s2 |
+| 512x5376 (full k) | 102 | 85 | 1.21x | 64/128/128, GSM 1, w8, s2 |
+
+The repo's tuned tables only cover M ∈ {16,24,32,48,64}, so every prefill size
+currently falls back to the in-code default (64/128/128, GSM 32, warps 4,
+stages 2). `tune_fp8_prefill.py` generates the missing `M>=128` entries.
+
+## ISA notes (rdna_v4_0.pdf vs what the kernels actually emit)
+
+Checked the Triton cache (`TRITON_CACHE_DIR`) with the ISA reference:
+
+* `v_wmma_f32_16x16x16_fp8_fp8` is emitted by `_w8a8_triton_block_scaled_mm` —
+  the FP8 matrix cores are used, not a bf16/FMA fallback. Nothing to win here.
+* `v_dual_*` (VOPD dual issue) appears in the RMSNorm/elementwise kernels.
+* RDNA4 WMMA table is 16x16x16 only (F16/BF16/IU8/IU4/FP8/BF8); there is no
+  16x16x32 FP8 form and no `v_mfma` (CDNA only) — nothing being missed.
+* RDNA4 *does* have `v_dot4_f32_fp8_fp8` (4-way fp8 vector dot) and
+  `v_dot2_f32_f16/bf16`. These only pay off for compute-bound small-M GEMMs;
+  decode is HBM-bandwidth-bound here, so they do not help.
+* Not present on RDNA4 (so no missed opportunity): `global_load_lds` (async
+  copy to LDS) and `v_cvt_scalef32_pk_fp8_f32` (scale-fused fp8 convert) —
+  both gfx950-only. Activation quant therefore has to scale in fp32 and then
+  convert, which is what it does.
+
+Conclusion: no instruction-level gap. The remaining prefill cost is
+*structural* — a serialized TP all-reduce per layer over PCIe.
+
+## Ranked opportunities
+
+1. **Overlap the all-reduce with compute** (31% of prefill, ~20% of decode
+   step). Needs either a 4-rank one-shot all-reduce (`RadianceAllreduce` only
+   implements 2 ranks) or DBO, which is currently rejected for LoRA. Expected:
+   prefill +20-30%, decode +10-15%.
+2. **Tuned prefill GEMM entries** (2-3% of prefill): run
+   `tune_fp8_prefill.py`, merge M>=128 into the `N=..,K=..,device_name=AMD_Radeon_R9700,...`
+   configs, verify greedy output is unchanged.
+3. **Explain the residual ~165 ms**: the most likely remaining causes are
+   kernel-launch/dispatch gaps (~720 launches per chunk) and cold clock ramps;
+   a `rocprofv3` attach would settle it, but `perf_event_paranoid=4` blocks it
+   without root.
+
+## Gotchas found while measuring
+
+* Prefix caching is on by default: identical repeated prompts hit the cache
+  (69-84% hit rate) and TTFT then reflects only the last-token forward pass.
+  Always use a unique nonce per request (as `bench_prefill.py` does).
+* Do not run GEMM/all-reduce microbenchmarks while the server is up: 30 GB of
+  32 GB is already resident, and one sweep took the whole server down.
