@@ -52,6 +52,14 @@ Adding M=128..2048 entries is worth 1.25-1.40x on the two worst shapes and
 6.2-6.4% end to end, and the outputs are bit-identical to the old configs
 (0 differing elements over 52M values), so greedy output cannot shift.
 
+### Trap: BLOCK_SIZE_K must stay <= the quantization group (128)
+The block-scaled Triton kernel loads one scale per `BLOCK_SIZE_K` chunk with
+`offs_ks = k * BLOCK_SIZE_K // group_k`, so any tile with `BLOCK_SIZE_K > 128`
+silently reuses the first 128-block's scale for the rest of the tile. Timings
+look great (1.5-1.9x) while the result is garbage: measured max|diff| 1.6-2.2e2
+against the BK=128 result on identical inputs. Both tuners now exclude BK>128.
+Every entry in the committed tables is BK<=128 and verified bit-identical.
+
 ### FP8 GEMM is already near matrix-core peak
 `N=10752,K=5376,M=2048` runs at **167 TFLOPS** per GPU; 64 CU @ 2.35 GHz gives
 ~154 TFLOPS nominal FP8. So the default config is not leaving much on the
@@ -103,7 +111,13 @@ Conclusion: no instruction-level gap. The remaining prefill cost is
    step). Needs either a 4-rank one-shot all-reduce (`RadianceAllreduce` only
    implements 2 ranks) or DBO, which is currently rejected for LoRA. Expected:
    prefill +20-30%, decode +10-15%.
-2. **Remaining GEMM shapes without a config file** (`2048x5376` q, `1024x5376`
+2. **Shapes still without a config file** (`2048x5376` sliding q, `1024x5376`
+   sliding kv, `512x5376` full kv, `65536x5376` lm_head): measured at BK<=128
+   the `1024x5376` decode tile alone is worth 61.5 -> 40.4 us at M=1 (~1 ms per
+   decode step over 50 layers) and 81 -> 49 us at M=64. Tune with
+   `tune_fp8_gemm.py` (per-M) and add files that carry *both* decode and
+   prefill keys, then re-verify bit-identity.
+3. **Remaining GEMM shapes without a config file** (`2048x5376` q, `1024x5376`
    k, `512x5376` full-k) still use the in-code default: worth another ~0.5% of
    prefill, but a new file would also change decode (M<=64) unless decode keys
    are tuned too.
