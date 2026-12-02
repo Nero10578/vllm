@@ -141,3 +141,57 @@ Baremetal installs were not exercised on the hardware used to port these overlay
 source changes are syntax-checked, but the native builds, the out-of-tree patches, and the new
 RDNA4 kernels need a serving qualification on the target GPUs before this is treated as equivalent
 to the published image.
+
+## Performance notes: Gemma-4-31B-it-FP8-block, TP=4 + multi-LoRA (gfx1201)
+
+Measured on 4x Radeon AI PRO R9700 (PCIe), `torch 2.14.0+rocm10.1.0`, `AITER 0.1.26`,
+512-token prompt / 256-token greedy decode, 30.5 GB VRAM per rank (weights + 15.9 GB KV).
+Three things dominate a decode step: the block-FP8 GEMMs (~13 ms), the 120 RCCL
+tensor-parallel all-reduces (~5.6 ms at 47 us per 10.5 KiB message) and the Punica LoRA
+shrink/expand pair per linear (~75 us per layer at rank 128).
+
+What this tree does about it:
+
+- **Block-FP8 GEMM dispatch** (`block_scaled_mm`, `RADIANCE_FP8_GEMM_MODE`): the previous
+  fork policy sent every `M<=8` GEMM to AITER's split-K Triton blockscale kernel. Re-measured
+  HBM-cold in CUDA-graph replay on the six TP=4 Gemma-4 projection shapes, that kernel loses to
+  vLLM's generic block-scaled Triton kernel at every decode size (e.g. `10752x5376` at M=1:
+  99 us vs 37 us when L2-warm, 99 us vs 93 us when HBM-cold) and only converges at M>=16.
+  `auto` now uses the generic kernel and keeps a table for shapes where a re-measurement shows
+  a win; `RADIANCE_FP8_GEMM_MODE=aiter` restores the old routing.
+- **Preshuffle for `compressed-tensors`** block-FP8 weights: `install_load_hook()` used to wrap
+  only `Fp8LinearMethod`, so `RADIANCE_PRESHUFFLE=1` was inert for compressed-tensors
+  checkpoints (including this Gemma-4 one). It now also wraps
+  `CompressedTensorsW8A8Fp8`, for the measured shape set only (`_PRESHUFFLE_SHAPES`), which is
+  worth ~4% on the no-adapter decode step and is neutral-to-faster at prefill sizes. It is
+  **skipped when LoRA is configured** (`RADIANCE_PRESHUFFLE_LORA=1` to force it): with adapters
+  the preshuffled layout makes the decode step ~1.8x slower (69 ms vs 38 ms), which is still
+  unexplained and needs a kernel-side follow-up.
+- **LoRA kernel configs**: the shipped `{gpu}_SHRINK.json` / `_EXPAND_TRUE.json` were selected
+  with eager event timing, which on this box is CPU-launch-bound (~80-150 us/call) and therefore
+  blind to the config. `radiance/bench/tune_lora_graph.py` re-tunes inside CUDA-graph replay with rotated
+  weight buffers (HBM-cold) and `radiance/bench/merge_lora_tune.py` merges the winners into the runtime
+  JSONs. The shrink kernel goes from 17.9 us to 10.5 us at rank 128 / M=1, and the two shapes
+  that had no tuned entry at all (`MAX_N` 2048/4096 expand for the fused QKV, `K` 2048/4096
+  shrink for `o_proj`) gain configs too. Tuned copies live in `radiance/configs/lora/`; point
+  `VLLM_TUNED_CONFIG_FOLDER` at a directory containing them.
+
+  The other `radiance/bench/` tools used for these numbers: `bench.py` (streaming
+  TTFT/ITL sweep against a running server), `bench_fp8_gemm_cold.py` (HBM-cold, graph-replay
+  block-FP8 GEMM comparison across the AITER split-K / generic / preshuffle paths),
+  `bench_lora_kernels.py` (per-module LoRA cost at model shapes) and `bench_ar.py`
+  (4-rank RCCL all-reduce latency, inherits `NCCL_*` for knob A/Bs).
+
+Measured effect on the serving script in this repo (`gemma-4-31b.sh`):
+
+| metric (512-token prompt, greedy) | before | after |
+|---|---|---|
+| base model, 1 request | 28.9 ms/token (34.6 tok/s) | 28.7 ms/token (34.8 tok/s) |
+| LoRA adapter, 1 request | 38.3 ms/token (27.6 tok/s) | 33.5 ms/token (29.9 tok/s) |
+| LoRA adapter, 16 requests | -- | 37.1 ms/token each, 460 tok/s aggregate |
+
+Not used, and why: `--enable-dbo` cannot hide the all-reduce latency behind compute because
+dual batch overlap rejects LoRA configs (`_get_dbo_unsupported_features`); the radiance one-shot
+all-reduce (`RadianceAllreduce`) only implements 2 ranks so TP=4 stays on RCCL; and the
+FlashInfer all-reduce+RMSNorm fusion pass needs the FlashInfer comm library, which has no ROCm
+build. A 4-rank one-shot all-reduce is the largest remaining win (~5 ms/step).

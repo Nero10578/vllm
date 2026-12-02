@@ -57,48 +57,118 @@ if _PS is not None:
         return torch.empty((A.shape[0], N), dtype=torch.bfloat16, device=A.device)
 
 
+# (N, K) block-FP8 weight shapes where the AITER preshuffle GEMM was measured at least as fast
+# as vLLM's generic block-scaled Triton kernel on gfx1201 (R9700), HBM-cold, CUDA-graph replay,
+# M=1 (µs generic -> preshuffle): 4096x5376 45.0 -> 38.0, 5120x5376 56.4 -> 46.9, 5376x5376
+# 57.5 -> 48.6, 5376x4096 62.7 -> 40.9, 10752x5376 93.5 -> 92.0, 5376x2048 14.5 -> 14.6.
+# This is the Gemma-4-31B TP=4 projection set. Other shapes keep the row-major weight so models
+# that were not measured here are unaffected. RADIANCE_PRESHUFFLE_ALL=1 shuffles everything.
+_PRESHUFFLE_SHAPES = frozenset({
+    (10752, 5376), (5376, 5376), (4096, 5376), (5120, 5376), (5376, 2048), (5376, 4096),
+})
+PRESHUFFLE_ALL = os.environ.get("RADIANCE_PRESHUFFLE_ALL", "0") == "1"
+
+
+def _skip_preshuffle_for_lora() -> bool:
+    """LoRA serving keeps the row-major layout.
+
+    Measured on the Gemma-4-31B TP=4 / rank-128 LoRA setup: preshuffling the block-FP8 weights
+    leaves the no-adapter decode step ~4% faster (27.6 ms vs 28.6 ms per token) but makes the
+    adapter decode step ~1.8x slower (69 ms vs 38 ms), so with LoRA configured the row-major
+    generic kernel is the only sane choice. Set RADIANCE_PRESHUFFLE_LORA=1 to override.
+    """
+    if os.environ.get("RADIANCE_PRESHUFFLE_LORA", "0") == "1":
+        return False
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        return cfg is not None and getattr(cfg, "lora_config", None) is not None
+    except Exception:
+        return False
+
+
+def _preshuffle_layer_weight(layer):
+    """Rewrite one block-FP8 layer weight into AITER's [N//16, K*16] preshuffle layout.
+
+    Called after the layer's own weight post-processing so the layout rewrite sees the final
+    weight/scale pair. No-op for anything that is not a genuine 128-block-scaled FP8 matrix.
+    """
+    try:
+        # DFlash linears already packed by radiance_w4 no longer carry an
+        # FP8 weight that the preshuffle hook may transform.
+        if getattr(layer, "_radiance_w4", None) is not None:
+            return
+        if getattr(layer, "_radiance_preshuffled", None) is not None:
+            return
+        if _skip_preshuffle_for_lora():
+            return
+        w = getattr(layer, "weight", None)
+        ws = getattr(layer, "weight_scale_inv", None)   # block-fp8 scale (deepseek-style name)
+        if ws is None:
+            ws = getattr(layer, "weight_scale", None)
+        if w is None or w.dtype != torch.float8_e4m3fn or w.dim() != 2:
+            return
+        N, Kk = int(w.shape[0]), int(w.shape[1])
+        if not PRESHUFFLE_ALL and (N, Kk) not in _PRESHUFFLE_SHAPES:
+            return
+        # only genuine 128-block-scaled weights: N,K multiples of 128, weight_scale [N/128, K/128]
+        ok = (N % 128 == 0 and Kk % 128 == 0 and ws is not None and ws.dim() == 2
+              and int(ws.shape[0]) == N // 128 and int(ws.shape[1]) == Kk // 128)
+        if not ok:
+            return
+        w_sh = _shuffle_weight(w.data, (16, 16))
+        if w_sh.numel() != N * Kk:          # shuffle must preserve element count
+            sys.stderr.write(f"[radiance] preshuffle skip N={N} K={Kk}: numel {w_sh.numel()} != {N*Kk}\n")
+            return
+        layer.weight = torch.nn.Parameter(w_sh.reshape(N // 16, Kk * 16).contiguous(), requires_grad=False)
+        layer._radiance_preshuffled = (N, Kk)
+        layer._radiance_N = N           # true output dim (weight.shape[0] is now N//16)
+    except Exception as e:
+        sys.stderr.write(f"[radiance] preshuffle skipped a layer: {e!r}\n")
+
+
 def install_load_hook():
-    """Wrap Fp8LinearMethod.process_weights_after_loading to shuffle every block-fp8 weight once at load.
-    Idempotent; must run before the model loads."""
+    """Shuffle block-fp8 weights once at load so the preshuffle GEMM route is reachable.
+
+    Wraps both quantization entry points that carry block-FP8 weights: Fp8LinearMethod (the
+    `fp8` quant method) and CompressedTensorsW8A8Fp8 (the `compressed-tensors` scheme used by
+    the FP8-block checkpoints, e.g. Gemma-4-31B-it-FP8-block). Idempotent; must run before the
+    model loads."""
     if not PRESHUFFLE or _PS is None:
         return
     import vllm.model_executor.layers.quantization.fp8 as _f8
-    if getattr(_f8.Fp8LinearMethod, "_radiance_preshuffle_wrapped", False):
-        return
-    _orig = _f8.Fp8LinearMethod.process_weights_after_loading
+    if not getattr(_f8.Fp8LinearMethod, "_radiance_preshuffle_wrapped", False):
+        _orig = _f8.Fp8LinearMethod.process_weights_after_loading
 
-    def _wrapped(self, layer):
-        _orig(self, layer)
-        try:
-            # DFlash linears already packed by radiance_w4 no longer carry an
-            # FP8 weight that the preshuffle hook may transform.
-            if getattr(layer, "_radiance_w4", None) is not None:
-                return
+        def _wrapped(self, layer):
+            _orig(self, layer)
             if not getattr(self, "block_quant", False):
                 return
-            w = getattr(layer, "weight", None)
-            ws = getattr(layer, "weight_scale_inv", None)   # block-fp8 scale (deepseek-style name)
-            if ws is None:
-                ws = getattr(layer, "weight_scale", None)
-            if w is None or w.dtype != torch.float8_e4m3fn or w.dim() != 2:
-                return
-            N, Kk = int(w.shape[0]), int(w.shape[1])
-            # only genuine 128-block-scaled weights: N,K multiples of 128, weight_scale [N/128, K/128]
-            ok = (N % 128 == 0 and Kk % 128 == 0 and ws is not None and ws.dim() == 2
-                  and int(ws.shape[0]) == N // 128 and int(ws.shape[1]) == Kk // 128)
-            if not ok:
-                return
-            w_sh = _shuffle_weight(w.data, (16, 16))
-            if w_sh.numel() != N * Kk:          # shuffle must preserve element count
-                sys.stderr.write(f"[radiance] preshuffle skip N={N} K={Kk}: numel {w_sh.numel()} != {N*Kk}\n"); return
-            layer.weight = torch.nn.Parameter(w_sh.reshape(N // 16, Kk * 16).contiguous(), requires_grad=False)
-            layer._radiance_preshuffled = (N, Kk)
-            layer._radiance_N = N           # true output dim (weight.shape[0] is now N//16)
-        except Exception as e:
-            sys.stderr.write(f"[radiance] preshuffle skipped a layer: {e!r}\n")
+            _preshuffle_layer_weight(layer)
 
-    _f8.Fp8LinearMethod.process_weights_after_loading = _wrapped
-    _f8.Fp8LinearMethod._radiance_preshuffle_wrapped = True
+        _f8.Fp8LinearMethod.process_weights_after_loading = _wrapped
+        _f8.Fp8LinearMethod._radiance_preshuffle_wrapped = True
+
+    # compressed-tensors block-FP8 scheme (Gemma-4-31B-it-FP8-block). Its own post-processing
+    # runs through the fp8_linear kernel, so wrapping the scheme catches every Linear once.
+    try:
+        from vllm.model_executor.layers.quantization.compressed_tensors.schemes\
+            .compressed_tensors_w8a8_fp8 import CompressedTensorsW8A8Fp8 as _CT
+        if not getattr(_CT, "_radiance_preshuffle_wrapped", False):
+            _orig_ct = _CT.process_weights_after_loading
+
+            def _wrapped_ct(self, layer):
+                _orig_ct(self, layer)
+                if getattr(self, "weight_block_size", None) != [128, 128]:
+                    return
+                _preshuffle_layer_weight(layer)
+
+            _CT.process_weights_after_loading = _wrapped_ct
+            _CT._radiance_preshuffle_wrapped = True
+    except Exception as e:  # pragma: no cover - optional scheme
+        sys.stderr.write(f"[radiance] compressed-tensors preshuffle hook skipped: {e!r}\n")
+
     sys.stderr.write("[radiance] preshuffle weight-shuffle-at-load hook installed\n")
     sys.stderr.flush()
 
@@ -673,16 +743,36 @@ def install_all():
         sys.stderr.write(f"[radiance] install_r4d_report failed: {e!r}\n")
 
 
+# ---- block-FP8 GEMM dispatch ----
+# RADIANCE_FP8_GEMM_MODE: auto (default, shape table) | vllm (generic Triton, ignores M) |
+# aiter (AITER split-K for every M) | preshuffle (AITER preshuffle; needs the load hook).
+FP8_GEMM_MODE = os.environ.get("RADIANCE_FP8_GEMM_MODE", "auto")
+
+# (N, K) shapes where AITER's split-K Triton blockscale GEMM beats vLLM's generic block-scaled
+# Triton kernel at decode-sized M. Measured on gfx1201 (R9700), TP=4 Gemma4 projections, in
+# CUDA-graph replay so Python launch cost is out of the picture. The fork previously routed *every*
+# M<=8 GEMM to AITER, but on these shapes AITER loses everywhere (M=1, µs: gup 70 vs 37,
+# down 40 vs 29, qkv 33 vs 26, o 25 vs 17) and only converges with the generic kernel at M>=16.
+# Keep this empty unless a re-measurement on a new shape set shows a win; `auto` then falls back
+# to the generic kernel for all M.
+_AITER_SPLITK_WIN_SHAPES: frozenset[tuple[int, int]] = frozenset()
+
+
 def block_scaled_mm(kernel, A, B, As, Bs):
-    """W8A8 block-FP8 GEMM (per-128-block scales) on gfx1201:
-      M<=8   AITER split-K Triton GEMM (1.5-1.9x vs generic at small M)
-      M>=16  vLLM generic kernel (AITER split-K regresses there)
-    Preshuffled weights ([N//16, K*16], shape-detected) take the AITER preshuffle route."""
+    """W8A8 block-FP8 GEMM (per-128-block scales) on gfx1201.
+
+    Default (`RADIANCE_FP8_GEMM_MODE=auto`): preshuffled weights take the AITER preshuffle route and
+    everything else uses vLLM's generic block-scaled Triton kernel, which is the fastest measured
+    path for the Gemma4 decode/prefill shapes on this GPU. Set the env knob to `aiter` to restore
+    the old M<=8 split-K routing."""
     M = A.shape[0]
     if GFX12 and _PS is not None and B.shape[1] == A.shape[1] * 16:   # preshuffled weight
         N = B.shape[0] * 16
         return torch.ops.radiance.preshuffle_gemm(A, B, As, Bs, N, A.shape[1])
-    if GFX12 and M <= 8:
+    if GFX12 and FP8_GEMM_MODE == "aiter":
+        return torch.ops.vllm.rocm_aiter_triton_gemm_a8w8_blockscale(
+            A, B, As, Bs, kernel.config.out_dtype)
+    if GFX12 and FP8_GEMM_MODE == "auto" and M <= 8 and (B.shape[0], B.shape[1]) in _AITER_SPLITK_WIN_SHAPES:
         return torch.ops.vllm.rocm_aiter_triton_gemm_a8w8_blockscale(
             A, B, As, Bs, kernel.config.out_dtype)
     return torch.ops.vllm.w8a8_triton_block_scaled_mm_func(
