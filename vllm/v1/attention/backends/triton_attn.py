@@ -154,8 +154,18 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         # requests (K=3/5, 8 q / 1 KV head, 2k-128k context) 64 segments were
         # faster or within 6% at 2k, and 1.1-3.6x faster from 8k up.
         self.max_seqs_64_segments = 0
-        if current_platform.is_cuda() and current_platform.is_device_capability(
-            (12, 0)
+        # Under-filled decode grids want 64 segments instead of 16. The heuristic is
+        # device-generic (CU count / heads), so it applies to gfx1201 too: with TP=4
+        # and 4 KV heads the full-attention decode runs 1 KV head per rank, and a
+        # 95k-token context then launches 1 x 1 x 16 = 16 programs on 64 CUs.
+        on_rdna4 = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx1201
+
+            on_rdna4 = on_gfx1201()
+        if on_rdna4 or (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability((12, 0))
         ):
             self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
                 NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
@@ -188,6 +198,17 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                     self.num_par_softmax_segments // NUM_PAR_SOFTMAX_SEGMENTS,
                 ),
             )
+        logger.info_once(
+            "TRITON_ATTN decode geometry: heads_q=%d heads_kv=%d head_dim=%d "
+            "CUs=%d seq_threshold_3D=%d segments=%d max_seqs_64_segments=%d",
+            self.num_heads_q,
+            self.num_heads_kv,
+            self.headdim,
+            current_platform.num_compute_units(),
+            self.seq_threshold_3D,
+            self.num_par_softmax_segments,
+            self.max_seqs_64_segments,
+        )
         self.softmax_segm_output = torch.empty(
             (
                 max_num_tokens_3d,
