@@ -28,7 +28,7 @@ in-tree). This directory supplies the rest of what the vllm-radiance image suppl
 | `pth`-based amdsmi startup hook | `radiance_amdsmi.pth`, `radiance_amdsmi.py` | `bootstrap.sh` |
 | General-plugin entry point (`radiance = radiance_kernels:install_all`) | `patches/install_radiance_hooks.py` | `bootstrap.sh` |
 | Tuned FP8 / MoE / MXFP4 configs | `radiance/configs/{fp8,moe,mxfp4}` | `bootstrap.sh` |
-| Tuned Punica LoRA shrink/expand configs | `radiance/configs/lora` | copied by hand into `VLLM_TUNED_CONFIG_FOLDER` |
+| Tuned Punica LoRA shrink/expand configs | `radiance/configs/lora` | `radiance/install_tuned_configs.sh` (renames for the local device, then copies into `VLLM_TUNED_CONFIG_FOLDER`) |
 | `libr4d` gfx1201 kernel library (`r4d.so`) | pinned source + `patches/r4d_radiance_extras.patch` | `bootstrap.sh` |
 | MXFP4/W4A8 HIP extension (`radiance_mxfp4_fp8.so`) | `radiance_mxfp4_fp8.hip` | `bootstrap.sh` |
 | Out-of-tree patches (torch / transformers / aiter) | `radiance/patches/` | `bootstrap.sh` |
@@ -139,6 +139,50 @@ the installed versions.
   file names must match `torch.cuda.get_device_name()` with spaces/dashes underscored
   (`AMD_Radeon_AI_PRO_R9700_...`). Copy them there, e.g.
   `cp radiance/configs/lora/*.json "$VLLM_TUNED_CONFIG_FOLDER"/`.
+
+## Porting this branch to another host
+
+The code changes need no new flags: the block-FP8 dispatch and the preshuffle gate live in
+`radiance_kernels.py`, and the LoRA gains come from config files. What *is* host specific:
+
+**Install time (`bootstrap.sh`)**
+
+- `RADIANCE_INSTALL_AITER=1`: the preshuffle GEMM and the AITER unified-attention backend come
+  from AITER. Without it the guards skip those paths (no crash, no gain).
+- The Rust frontend `vllm/vllm-rs` is **gitignored** and produced by cargo (toolchain pinned in
+  `rust-toolchain.toml`, 1.95) as an *optional* `setup.py` step. Install rustup/cargo first and
+  build with `VLLM_REQUIRE_RUST_FRONTEND=1` so a missing toolchain fails loudly instead of
+  silently omitting the binary. Otherwise drop `VLLM_USE_RUST_FRONTEND=1` from the serve script:
+  it raises `FileNotFoundError: VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was not
+  found` at startup.
+
+**Tuned configs are device-name keyed**
+
+- Block-FP8 GEMM configs embed the ROCm platform device name (`device_name=AMD_Radeon_R9700`).
+  On another GPU model the loader logs `Using default W8A8 Block FP8 kernel config` and
+  everything still runs, just on default tiles.
+- Punica LoRA configs must be named `<$DEVICE>_SHRINK.json` / `<$DEVICE>_EXPAND_TRUE.json`, where
+  `$DEVICE` is torch's device name with spaces **and dashes** replaced by `_`. On the R9700 that
+  is `AMD_Radeon_AI_PRO_R9700`, i.e. *not* the same stem the FP8 configs use. Nothing installs
+  them automatically; run `radiance/install_tuned_configs.sh` (it resolves both spellings from the
+  live device, backs up anything it overwrites, and `--check` only reports).
+
+**Serve-script values to edit** (`gemma-4-31b.sh` in the sibling folder)
+
+| value | why |
+|---|---|
+| `TRITON_CACHE_DIR` | local path; never copy another host's cache |
+| `VLLM_TUNED_CONFIG_FOLDER` | the directory `install_tuned_configs.sh` wrote to |
+| `--kv-cache-memory` | per-GPU bytes; sized here for 32 GB cards |
+| `HIP_VISIBLE_DEVICES`, `-tp N`, model + `--lora-modules` paths | host specific |
+
+Keep the `RADIANCE_*` / `VLLM_ROCM_USE_AITER*` block (or just `source radiance/radiance-env.sh`),
+the per-kind `--attention-config`, and `--enable-lora --max-loras … --max-lora-rank 128`: the LoRA
+configs are rank-128 tiles, and any `--max-loras` value resolves to the same config bucket.
+
+Caveat: the dispatch and preshuffle tables in `radiance_kernels.py` were measured on TP=4 Gemma-4
+projection shapes. At a different TP size the shapes change (the committed block-FP8 configs cover
+several other TP/model combinations), and `auto` simply uses the generic kernel for the rest.
 
 ## Compatibility note
 
