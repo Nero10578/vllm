@@ -125,6 +125,23 @@ kinds, so the serve script now runs `{"backend": "TRITON_ATTN"}`.
 Output is not bit-identical to the old config (different attention kernel);
 2 of 3 chat prompts differed in wording, both coherent.
 
+### `--fully-sharded-loras`: measured slower, keep it off
+
+With TP=4 and rank 128 (so 32 rank columns per rank) the fully sharded path adds
+a reduction per adapted layer, which this PCIe box cannot absorb. A/B, same
+protocol, mbt=4096, TRITON_ATTN, adapter LuneLight r128:
+
+| metric | sharded off | `--fully-sharded-loras` | |
+|---|---|---|---|
+| LoRA decode 512 ctx, conc 1 | 41.22 tok/s (ITL 24.65 ms) | 35.50 (28.39) | -13.9% |
+| LoRA decode 512 ctx, conc 16 | 491 tok/s agg (ITL 37.08) | 421 (38.42) | -14.3% |
+| LoRA prefill 556 tok | 169.1 ms (3288 tok/s) | 184.7 (2988) | -9.1% |
+| LoRA prefill 4134 tok | 1245.2 ms (3320) | 1302.3 (3177) | -4.3% |
+| base decode (no adapter) | 50.55 tok/s | 43.64 | -13.7% |
+
+Baseline repeated twice (41.22/41.19 tok/s, 491/490 tok/s agg) so the delta is
+not drift. Shipped config keeps the flag off.
+
 ### Earlier dead ends that may not have been dead ends
 `MAX_BATCHED_TOKENS` and `ATTN_CONFIG` were passed to `./watcher.sh --daemon` in
 the belief that tmux forwards the caller's environment. It does not: tmux only
