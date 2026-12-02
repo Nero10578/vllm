@@ -239,6 +239,12 @@ class RadianceAllreduce:
     def custom_all_reduce(self, inp: torch.Tensor):
         if not self.should_custom_ar(inp):
             return None
+        # Proof that the path is actually taken at runtime (not merely installed):
+        # one line per process, then silence.
+        if not self._logged:
+            self._logged = True
+            _log(f"AR4 in use: first message {inp.shape} {inp.numel() * inp.element_size()} B "
+                 f"(rank {self.rank})")
         with torch.cuda.device(self.device):
             out = torch.empty_like(inp)
             nbytes = inp.numel() * inp.element_size()
@@ -341,20 +347,35 @@ def install_custom_ar():
 #   [32,5376] 336 KiB   70 -> 54 us   (1.3x)
 #   [64,5376] 672 KiB   93 -> 106 us  (0.9x)
 #   [2048,5376] 21 MiB  1684 -> 3013 us (0.56x)
-# hence RADIANCE_AR4_MAX_KB (default 256 = up to 32 decode tokens).
+# hence RADIANCE_AR4_MAX_KB (default 1024 = covers [32, 5376] = 344 KiB).
 #
-# End-to-end status: the isolated collective is 4.2x faster, but that does NOT
-# show up in a served decode step. A/B with the same protocol (512-token prompt,
-# --max-num-batched-tokens 8192): 36.17 vs 36.31 tok/s at concurrency 1, 604 vs
-# 606 tok/s aggregate at 16, ITL 37.91 vs 38.00 ms at 62k context, 40.77 vs
-# 40.52 ms at 95k context - all inside run-to-run noise. An earlier A/B at
-# --max-num-batched-tokens 2048 showed +1.6%/+6.1%, which did not reproduce.
-# So the RCCL all-reduce must cost far less in-model than the standalone
-# back-to-back bench implies (that bench includes per-call host launch overhead
-# the served path does not pay, since decode is graph-captured). Left default-off:
-# no measured benefit to pay the 1-ulp change for.
+# End-to-end status (verified with runtime instrumentation, not inference from the
+# install log). The served decode reduction is ALWAYS a padded batch message -
+# torch.Size([16, 5376]) = 172 KiB at 512-ctx, [32, 5376] = 344 KiB for
+# multi-request long-context - never the 10.5 KiB [1, 5376] the standalone bench
+# benchmarks, because the cudagraph batch is padded to the captured bucket. The
+# gate log ("AR4 gate: ... -> RCCL") and "AR4 in use: first message ..." lines
+# below exist so this can be checked per run.
 #
-# Env: RADIANCE_USE_R4D_AR4 (0 = off) and RADIANCE_AR4_MAX_KB (256) size cap,
+# A/B with the gate at 1024 KiB (so [32, 5376] also takes the pair path), same
+# protocol, all-TRITON_ATTN, mbt=4096, AR4 proven active in the ON runs:
+#
+#   LoRA decode 512 ctx, conc 1     41.19 -> 41.25 tok/s
+#   LoRA decode 512 ctx, conc 16     491  -> 491   tok/s agg
+#   base decode 512 ctx, conc 1     50.48 -> 50.56 tok/s
+#   base decode 512 ctx, conc 16     606  -> 626   tok/s agg  (noise band)
+#   decode 62k ctx, conc 1          38.20 -> 38.20 tok/s
+#   decode 95k ctx, conc 1          33.68 -> 34.86 tok/s  (+3.5%, noise)
+#   2 x 62k ctx, conc 2             69.11 -> 69.22 tok/s agg
+#   4 x 32k ctx, conc 4            157.07 -> 153.50 tok/s agg (-2.3%, noise)
+#
+# i.e. no reproducible gain at any size or concurrency. Reason: the standalone
+# bench pays ~20-30 us of host launch overhead per call that a graph-captured
+# decode step does not, so RCCL's in-model cost is far below the 56 us measured
+# there; and at 172-344 KiB the two-round tree's 2x bytes offset the saved hops.
+# Left default-off.
+#
+# Env: RADIANCE_USE_R4D_AR4 (0 = off) and RADIANCE_AR4_MAX_KB (1024) size cap,
 #      RADIANCE_AR4_WPB (700) 16B-words per block, RADIANCE_AR4_NT (1024) threads.
 #      NOTE: on this host the knob does NOT reach the model workers via the
 #      environment (they only see a handful of RADIANCE_* vars), so flip the
@@ -431,7 +452,7 @@ class RadianceAllreduce4:
             _log(f"AR4 disabled: kernel unavailable ({exc!r})")
             return
 
-        cap_kb = int(os.environ.get("RADIANCE_AR4_MAX_KB") or 256)
+        cap_kb = int(os.environ.get("RADIANCE_AR4_MAX_KB") or 1024)
         max_bytes = (min(_MAX_BYTES, cap_kb * 1024) // 16) * 16
         self.max_bytes = max_bytes
         self.nt = int(os.environ.get("RADIANCE_AR4_NT", "1024"))
@@ -472,6 +493,8 @@ class RadianceAllreduce4:
             return
 
         self._tmp = {}
+        self._logged = False
+        self._seen_gated_out = set()
         self.disabled = False
         _log(f"custom all-reduce INSTALLED 4-rank recursive doubling "
              f"(rank={self.rank} partners={self.rank ^ 1},{self.rank ^ 2} "
@@ -484,6 +507,10 @@ class RadianceAllreduce4:
             return False
         nbytes = inp.numel() * inp.element_size()
         if nbytes == 0 or nbytes % 16 != 0 or nbytes > self.max_bytes:
+            key = (inp.numel(), inp.element_size())
+            if key not in self._seen_gated_out:
+                self._seen_gated_out.add(key)
+                _log(f"AR4 gate: {inp.shape} {nbytes} B > {self.max_bytes} B -> RCCL")
             return False
         return inp.is_contiguous() and inp.data_ptr() % 16 == 0
 
@@ -502,6 +529,12 @@ class RadianceAllreduce4:
     def custom_all_reduce(self, inp: torch.Tensor):
         if not self.should_custom_ar(inp):
             return None
+        # Proof that the path is actually taken at runtime (not merely installed):
+        # one line per process, then silence.
+        if not self._logged:
+            self._logged = True
+            _log(f"AR4 in use: first message {inp.shape} {inp.numel() * inp.element_size()} B "
+                 f"(rank {self.rank})")
         with torch.cuda.device(self.device):
             stream = torch.cuda.current_stream(self.device).cuda_stream
             tmp = self._tmp_for(inp)
