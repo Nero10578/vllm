@@ -2,11 +2,12 @@
 # =============================================================================
 # Install the tuned Punica LoRA kernel configs for the GPU in *this* host.
 #
-# The LoRA config filenames must match the device name as vLLM spells it
-# (torch.cuda.get_device_name() with spaces and dashes replaced by '_'), and the
-# kernels only read them from $VLLM_TUNED_CONFIG_FOLDER.  The committed configs
-# in radiance/configs/lora/ are named for the R9700, so a different card needs
-# the files renamed.  This script renames and copies them.
+# The LoRA configs ship inside the package and are read from
+# vllm/lora/ops/triton_ops/configs/, but their filenames must match the device
+# name as vLLM spells it (torch.cuda.get_device_name() with spaces and dashes
+# replaced by '_').  The shipped files are named for the R9700, so a *different*
+# card needs them renamed and pointed at with $VLLM_TUNED_CONFIG_FOLDER - which
+# is what this script does.  On an R9700 host it is not needed at all.
 #
 # Both LoRA config files are keyed for:
 #   * max_lora_rank 128 (get_lora_op_configs falls back to the nearest
@@ -22,7 +23,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="$ROOT/radiance/configs/lora"
+SRC="$ROOT/vllm/lora/ops/triton_ops/configs"
 DEST="${RADIANCE_TUNE_DIR:-${VLLM_TUNED_CONFIG_FOLDER:-}}"
 PY="${VLLM_PY:-$ROOT/.venv/bin/python}"
 CHECK=0
@@ -72,7 +73,7 @@ if [ "$FP8_STEM" != "AMD_Radeon_R9700" ]; then
 fi
 
 if [ "$LORA_STEM" != "AMD_Radeon_AI_PRO_R9700" ]; then
-  warn "radiance/configs/lora were tuned on the R9700; installing them for"
+  warn "the shipped LoRA configs were tuned on the R9700; installing them for"
   warn "'${DEVICE//_/ }' anyway - they are per-shape tile choices, so they are"
   warn "safe, but the numbers behind them do not transfer."
 fi

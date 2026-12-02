@@ -1,7 +1,10 @@
 # Multi-LoRA Tuning
 
-**Note**: The LoRA configuration folder should be specified by exporting `VLLM_TUNED_CONFIG_FOLDER=/path/to/configs`.
-Without this, the shrink/expand kernels will use default configurations.
+**Note**: Tuned configs are read from `VLLM_TUNED_CONFIG_FOLDER=/path/to/configs` when it is set,
+and otherwise from the `configs/` directory shipped next to this README (vLLM-radiance addition,
+matching how the block-FP8 GEMM and fused-MoE tuned configs are packaged). Files are keyed by
+device name (torch's device name with spaces and dashes replaced by `_`); a device without an
+entry uses default configurations.
 
 ## Tuning Process
 

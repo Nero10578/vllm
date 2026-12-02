@@ -158,37 +158,52 @@ def _get_lora_b_ptr(
     return _LORA_B_PTR_DICT.get(key)
 
 
+def _lora_op_config_dirs() -> tuple[Path, ...]:
+    """Directories searched for tuned LoRA kernel configs, in priority order.
+
+    `VLLM_TUNED_CONFIG_FOLDER` (the upstream override) wins, then the configs shipped
+    inside the package next to this module - the same arrangement the block-FP8 GEMM
+    and fused-MoE kernels use, so a plain install has them without any env var. Both
+    locations are keyed by device name, so a device without an entry silently falls
+    back to the default launch config.
+    """
+    dirs = []
+    if envs.VLLM_TUNED_CONFIG_FOLDER is not None:
+        dirs.append(Path(envs.VLLM_TUNED_CONFIG_FOLDER))
+    dirs.append(Path(__file__).with_name("configs"))
+    return tuple(dirs)
+
+
 @functools.lru_cache
 def load_lora_op_config(op_type: str, add_inputs: bool | None) -> dict | None:
-    user_defined_config_folder = envs.VLLM_TUNED_CONFIG_FOLDER
     # Avoid optimizing for the batch invariant case. Use default config
-    if user_defined_config_folder is not None and not is_batch_invariant:
-        gpu_name = torch.cuda.get_device_name()
-        gpu_name = gpu_name.replace(" ", "_")
-        gpu_name = gpu_name.replace("-", "_")
+    if is_batch_invariant:
+        return None
 
-        config_fname = None
-        # only expand op needs to consider add_inputs
-        if op_type == "expand":
-            config_fname = (
-                f"{gpu_name}_{op_type.upper()}_{str(add_inputs).upper()}.json"
-            )
-        else:
-            config_fname = f"{gpu_name}_{op_type.upper()}.json"
+    gpu_name = torch.cuda.get_device_name()
+    gpu_name = gpu_name.replace(" ", "_")
+    gpu_name = gpu_name.replace("-", "_")
 
-        config_path = Path(f"{user_defined_config_folder}/{config_fname}")
-        if not config_path.exists():
-            logger.warning_once(f"No LoRA kernel configs found in {config_path}")
-            return None
-
-        # Load json
-        logger.info_once(f"Using tuned LoRA kernel configs from {config_path}.")
-        with open(str(config_path)) as f:
-            config_data = json.load(f)
+    # only expand op needs to consider add_inputs
+    if op_type == "expand":
+        config_fname = f"{gpu_name}_{op_type.upper()}_{str(add_inputs).upper()}.json"
     else:
-        config_data = None
+        config_fname = f"{gpu_name}_{op_type.upper()}.json"
 
-    return config_data
+    searched: list[str] = []
+    for config_dir in _lora_op_config_dirs():
+        config_path = config_dir / config_fname
+        if config_path.exists():
+            logger.info_once(f"Using tuned LoRA kernel configs from {config_path}.")
+            with open(str(config_path)) as f:
+                return json.load(f)
+        searched.append(str(config_path))
+
+    logger.warning_once(
+        f"No LoRA kernel configs found in {' or '.join(searched)}. "
+        "Using default LoRA kernel configs."
+    )
+    return None
 
 
 @functools.lru_cache

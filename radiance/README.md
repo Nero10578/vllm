@@ -29,7 +29,7 @@ in-tree). This directory supplies the rest of what the vllm-radiance image suppl
 | General-plugin entry point (`radiance = radiance_kernels:install_all`) | `patches/install_radiance_hooks.py` | `bootstrap.sh` |
 | Tuned FP8 / MoE / MXFP4 configs | `radiance/configs/{fp8,moe,mxfp4}` | `bootstrap.sh` |
 | Rust frontend binary (`vllm/vllm-rs`) | `rust/` (gitignored artifact) | `bootstrap.sh` (`RADIANCE_SKIP_RUST=1` to skip) |
-| Tuned Punica LoRA shrink/expand configs | `radiance/configs/lora` | `radiance/install_tuned_configs.sh` (renames for the local device, then copies into `VLLM_TUNED_CONFIG_FOLDER`) |
+| Tuned Punica LoRA shrink/expand configs | `vllm/lora/ops/triton_ops/configs/` | shipped in the package (`package_data`); `radiance/install_tuned_configs.sh` only to rename them for a device whose name differs |
 | `libr4d` gfx1201 kernel library (`r4d.so`) | pinned source + `patches/r4d_radiance_extras.patch` | `bootstrap.sh` |
 | MXFP4/W4A8 HIP extension (`radiance_mxfp4_fp8.so`) | `radiance_mxfp4_fp8.hip` | `bootstrap.sh` |
 | Out-of-tree patches (torch / transformers / aiter) | `radiance/patches/` | `bootstrap.sh` |
@@ -137,11 +137,16 @@ the installed versions.
   only place the block-FP8 GEMM loader looks (`get_w8a8_block_fp8_configs`). The in-tree copies
   of the Gemma-4 TP=4 shapes are what an editable install uses today; keep both in sync.
 - `radiance/configs/moe/*.json` goes to `vllm/model_executor/layers/fused_moe/configs/`.
-- `radiance/configs/lora/*.json` are **not** installed by `bootstrap.sh`: the Punica kernels
-  only read them from `$VLLM_TUNED_CONFIG_FOLDER` (`vllm/lora/ops/triton_ops/utils.py`), whose
-  file names must match `torch.cuda.get_device_name()` with spaces/dashes underscored
-  (`AMD_Radeon_AI_PRO_R9700_...`). Copy them there, e.g.
-  `cp radiance/configs/lora/*.json "$VLLM_TUNED_CONFIG_FOLDER"/`.
+- `vllm/lora/ops/triton_ops/configs/*.json` hold the Punica LoRA shrink/expand tiles. Upstream
+  reads them only from `$VLLM_TUNED_CONFIG_FOLDER`, so this fork also searches the package
+  directory next to the kernel (`load_lora_op_config`), the same way the block-FP8 GEMM and
+  fused-MoE loaders do: no env var and no install step are needed, and
+  `VLLM_TUNED_CONFIG_FOLDER` (if set) still takes priority for local overrides. File names must
+  match `torch.cuda.get_device_name()` with spaces **and dashes** underscored
+  (`AMD_Radeon_AI_PRO_R9700_...` - note this differs from the block-FP8 stem). On a device with
+  a different name they are simply not found and the default tiles are used; run
+  `radiance/install_tuned_configs.sh` to rename the shipped files and point
+  `VLLM_TUNED_CONFIG_FOLDER` at the result.
 
 ## Porting this branch to another host
 
@@ -165,18 +170,20 @@ The code changes need no new flags: the block-FP8 dispatch and the preshuffle ga
 - Block-FP8 GEMM configs embed the ROCm platform device name (`device_name=AMD_Radeon_R9700`).
   On another GPU model the loader logs `Using default W8A8 Block FP8 kernel config` and
   everything still runs, just on default tiles.
-- Punica LoRA configs must be named `<$DEVICE>_SHRINK.json` / `<$DEVICE>_EXPAND_TRUE.json`, where
-  `$DEVICE` is torch's device name with spaces **and dashes** replaced by `_`. On the R9700 that
-  is `AMD_Radeon_AI_PRO_R9700`, i.e. *not* the same stem the FP8 configs use. Nothing installs
-  them automatically; run `radiance/install_tuned_configs.sh` (it resolves both spellings from the
-  live device, backs up anything it overwrites, and `--check` only reports).
+- Punica LoRA configs ship in the package (`vllm/lora/ops/triton_ops/configs/`) and are found
+  without any env var, but they must be named `<$DEVICE>_SHRINK.json` / `<$DEVICE>_EXPAND_TRUE.json`
+  where `$DEVICE` is torch's device name with spaces **and dashes** replaced by `_`. On the R9700
+  that is `AMD_Radeon_AI_PRO_R9700`, i.e. *not* the same stem the FP8 configs use. For a device
+  with a different name, `radiance/install_tuned_configs.sh` renames the shipped files into
+  `$VLLM_TUNED_CONFIG_FOLDER` (which takes priority); it resolves both spellings from the live
+  device, backs up anything it overwrites, and `--check` only reports.
 
 **Serve-script values to edit** (`gemma-4-31b.sh` in the sibling folder)
 
 | value | why |
 |---|---|
 | `TRITON_CACHE_DIR` | local path; never copy another host's cache |
-| `VLLM_TUNED_CONFIG_FOLDER` | the directory `install_tuned_configs.sh` wrote to |
+| `VLLM_TUNED_CONFIG_FOLDER` | optional; only to override the shipped LoRA configs (or after `install_tuned_configs.sh` on a non-R9700 card) |
 | `--kv-cache-memory` | per-GPU bytes; sized here for 32 GB cards |
 | `HIP_VISIBLE_DEVICES`, `-tp N`, model + `--lora-modules` paths | host specific |
 
@@ -235,8 +242,8 @@ What this tree does about it:
   weight buffers (HBM-cold) and `radiance/bench/merge_lora_tune.py` merges the winners into the runtime
   JSONs. The shrink kernel goes from 17.9 us to 10.5 us at rank 128 / M=1, and the two shapes
   that had no tuned entry at all (`MAX_N` 2048/4096 expand for the fused QKV, `K` 2048/4096
-  shrink for `o_proj`) gain configs too. Tuned copies live in `radiance/configs/lora/`; point
-  `VLLM_TUNED_CONFIG_FOLDER` at a directory containing them.
+  shrink for `o_proj`) gain configs too. The tuned files ship in
+  `vllm/lora/ops/triton_ops/configs/`, so they apply with no env var or install step.
 
   The other `radiance/bench/` tools used for these numbers: `bench.py` (streaming
   TTFT/ITL sweep against a running server), `bench_fp8_gemm_cold.py` (HBM-cold, graph-replay
