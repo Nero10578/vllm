@@ -27,7 +27,8 @@ in-tree). This directory supplies the rest of what the vllm-radiance image suppl
 | Runtime modules (`radiance_kernels`, `radiance_gdn`, ...) | repo root, `radiance_*.py` | wheel (`py_modules` in `setup.py`) |
 | `pth`-based amdsmi startup hook | `radiance_amdsmi.pth`, `radiance_amdsmi.py` | `bootstrap.sh` |
 | General-plugin entry point (`radiance = radiance_kernels:install_all`) | `patches/install_radiance_hooks.py` | `bootstrap.sh` |
-| Tuned FP8 / MoE / MXFP4 configs | `radiance/configs/` | `bootstrap.sh` |
+| Tuned FP8 / MoE / MXFP4 configs | `radiance/configs/{fp8,moe,mxfp4}` | `bootstrap.sh` |
+| Tuned Punica LoRA shrink/expand configs | `radiance/configs/lora` | copied by hand into `VLLM_TUNED_CONFIG_FOLDER` |
 | `libr4d` gfx1201 kernel library (`r4d.so`) | pinned source + `patches/r4d_radiance_extras.patch` | `bootstrap.sh` |
 | MXFP4/W4A8 HIP extension (`radiance_mxfp4_fp8.so`) | `radiance_mxfp4_fp8.hip` | `bootstrap.sh` |
 | Out-of-tree patches (torch / transformers / aiter) | `radiance/patches/` | `bootstrap.sh` |
@@ -125,6 +126,19 @@ the installed versions.
   hardware before it can be carried; until then GDN metadata is built per KV-cache group as upstream.
 - `patch_mtp_mm_mask` - the V1 multimodal MTP mask overlay was retired for vLLM 0.34.
 - `patch_lfm3_backport` - applies to the vendored `upstream/vllm-lfm3` source, not this tree.
+
+## Where the tuned configs are read from
+
+- `radiance/configs/fp8/*.json` (and the `int4_w4a16` MoE entry that shares the directory)
+  are installed into `vllm/model_executor/layers/quantization/utils/configs/`, which is the
+  only place the block-FP8 GEMM loader looks (`get_w8a8_block_fp8_configs`). The in-tree copies
+  of the Gemma-4 TP=4 shapes are what an editable install uses today; keep both in sync.
+- `radiance/configs/moe/*.json` goes to `vllm/model_executor/layers/fused_moe/configs/`.
+- `radiance/configs/lora/*.json` are **not** installed by `bootstrap.sh`: the Punica kernels
+  only read them from `$VLLM_TUNED_CONFIG_FOLDER` (`vllm/lora/ops/triton_ops/utils.py`), whose
+  file names must match `torch.cuda.get_device_name()` with spaces/dashes underscored
+  (`AMD_Radeon_AI_PRO_R9700_...`). Copy them there, e.g.
+  `cp radiance/configs/lora/*.json "$VLLM_TUNED_CONFIG_FOLDER"/`.
 
 ## Compatibility note
 
