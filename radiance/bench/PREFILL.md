@@ -27,6 +27,33 @@ nothing (3.35 vs 3.32 k tok/s), and the attention backend
 (`TRITON_ATTN` sliding + `ROCM_AITER_UNIFIED_ATTN` full vs all-AITER) changes
 nothing either — so chunking and attention are *not* where prefill time goes.
 
+## Long prompts (the workload that matters: ~100K input)
+
+TTFT / prefill throughput vs `--max-num-batched-tokens` (single request, cold
+cache, model = base, kv-cache-memory 17.2 GB, max-model-len 262144):
+
+| prompt | mbt=4096 | mbt=8192 | mbt=16384 | mbt=32768 |
+|---|---|---|---|---|
+| 16.4k | 4993 ms (3290) | 5013 (3276) | 5024 (3269) | - |
+| 32.8k | 12322 (2663) | 12320 (2663) | 12296 (2668) | - |
+| 65.6k | 34378 (1907) | 34043 (1926) | 33934 (1933) | - |
+| 100.0k | 68050 (1470) | 67132 (1490) | 67106 (1491) | - |
+
+So for long prompts the chunk size is worth ~1.4% (4096 -> 16384) and nothing
+beyond that: at these sizes each chunk is already large enough to amortise the
+per-chunk cost, and the run is attention/GEMM bound. mbt=32768 does not fit:
+the profile run leaves less KV room than max-model-len needs
+("17.71 GiB KV cache needed, larger than the available 16.02 GiB").
+
+The 2-4k regime is where chunk size actually matters (a split prefill pays a
+flat ~105 ms for the tail chunk, see the boundary sweep), but that regime is
+not this workload - so 8192 is the shipped default (matches 16384 within noise,
+leaves activation room).
+
+Decode at long context, conc 1: 37.9 ms/step at 62k, 40.5 ms/step at 95k
+(28 tok/s). Concurrency: 4 x 62k requests OOM the card - with 17.2 GB of KV
+cache at ~90 KB/token per request, only ~1.9 concurrent 100k requests fit.
+
 ## Where the time goes (per 2048-token chunk, 636 ms)
 
 | component | time | share | evidence |

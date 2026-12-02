@@ -343,9 +343,22 @@ def install_custom_ar():
 #   [2048,5376] 21 MiB  1684 -> 3013 us (0.56x)
 # hence RADIANCE_AR4_MAX_KB (default 256 = up to 32 decode tokens).
 #
-# Env: RADIANCE_USE_R4D_AR4 (0 = off, opt in via radiance/radiance-env.sh) and
-#      RADIANCE_AR4_MAX_KB (256) size cap,
+# End-to-end status: the isolated collective is 4.2x faster, but that does NOT
+# show up in a served decode step. A/B with the same protocol (512-token prompt,
+# --max-num-batched-tokens 8192): 36.17 vs 36.31 tok/s at concurrency 1, 604 vs
+# 606 tok/s aggregate at 16, ITL 37.91 vs 38.00 ms at 62k context, 40.77 vs
+# 40.52 ms at 95k context - all inside run-to-run noise. An earlier A/B at
+# --max-num-batched-tokens 2048 showed +1.6%/+6.1%, which did not reproduce.
+# So the RCCL all-reduce must cost far less in-model than the standalone
+# back-to-back bench implies (that bench includes per-call host launch overhead
+# the served path does not pay, since decode is graph-captured). Left default-off:
+# no measured benefit to pay the 1-ulp change for.
+#
+# Env: RADIANCE_USE_R4D_AR4 (0 = off) and RADIANCE_AR4_MAX_KB (256) size cap,
 #      RADIANCE_AR4_WPB (700) 16B-words per block, RADIANCE_AR4_NT (1024) threads.
+#      NOTE: on this host the knob does NOT reach the model workers via the
+#      environment (they only see a handful of RADIANCE_* vars), so flip the
+#      default in the code below to enable it.
 
 class _Pair:
     """One 2-rank one-shot all-reduce instance between this rank and `partner`."""
