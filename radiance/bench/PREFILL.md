@@ -61,7 +61,7 @@ cache at ~90 KB/token per request, only ~1.9 concurrent 100k requests fit.
 | TP all-reduce (120 calls) | ~200 ms | 31% | `bench_ar.py`: [2048,5376] bf16 = 21 MiB → 1.67 ms @ 13.1 GB/s; 2 RowParallelLinear/layer x 60 layers |
 | FP8 block GEMM | ~190 ms | 30% | `tune_fp8_prefill.py` at M=2048, summed over the 7 per-rank shapes x 60 layers |
 | elementwise / RMSNorm / activation quant | ~50 ms | 8% | per-layer byte counts at ~640 GB/s |
-| attention (50 sliding + 10 full) | < 20 ms | 3% | backend swap is within noise |
+| attention (50 sliding + 10 full) | < 20 ms | 3% | at *short* prompts only - see below |
 | unattributed (launch gaps, cold clocks, dispatch) | ~165 ms | 26% | residual |
 
 ### All-reduce: RCCL is at its ceiling, but a 2-round tree beats it for decode
@@ -97,6 +97,33 @@ the reduction order is a tree, not RCCL's ring, so results differ by <=1 bf16 ul
 - deterministic, but greedy text diverged on 1 of 3 chat prompts (one word).
 Hence `RADIANCE_USE_R4D_AR4` defaults to 0; see the knob in
 `radiance/radiance-env.sh`.
+
+### Attention backend: AITER unified is a trap on gfx1201 (biggest single win)
+
+The shipped per-kind config sent the 50 sliding-window layers to `TRITON_ATTN`
+and the 10 full-attention layers to `ROCM_AITER_UNIFIED_ATTN`. At short prompts
+that choice is invisible (attention is ~3% of the work), which is why it looked
+like a no-op. At long prompts the full-attention layers dominate, and AITER's
+unified kernel (32 heads, head_dim 512, 4 KV heads) is far slower than Triton:
+
+| metric | mixed (AITER full) | all TRITON_ATTN | |
+|---|---|---|---|
+| prefill 65.6k | 34043 ms (1926 tok/s) | **28533 (2298)** | +19.3% |
+| prefill 100.0k | 67132 ms (1490) | **54116 (1849)** | +24.1% |
+| prefill 595 / 2137 | 152.6 / 513.5 ms | 153.1 / 513.6 | unchanged |
+| decode 512 ctx, conc 1 | 36.31 tok/s (ITL 27.76) | **50.53 (20.10)** | +39.2% |
+| decode 512 ctx, conc 16 | 606 tok/s agg | 622 agg | +2.6% |
+| decode 62k ctx, conc 1 | 30.06 (ITL 38.00) | **38.20 (29.91)** | +27.1% |
+| decode 95k ctx, conc 1 | 28.20 (ITL 40.52) | **33.68 (33.92)** | +19.4% |
+| LoRA decode 512, conc 1 | - | 41.16 tok/s (ITL 24.68) | - |
+
+`--attention-config '{"backend": "ROCM_AITER_UNIFIED_ATTN"}'` for *all* layers is
+not even valid for this model: it fails at startup with
+"partial multimodal token full attention not supported". Triton handles both
+kinds, so the serve script now runs `{"backend": "TRITON_ATTN"}`.
+
+Output is not bit-identical to the old config (different attention kernel);
+2 of 3 chat prompts differed in wording, both coherent.
 
 ### Earlier dead ends that may not have been dead ends
 `MAX_BATCHED_TOKENS` and `ATTN_CONFIG` were passed to `./watcher.sh --daemon` in
