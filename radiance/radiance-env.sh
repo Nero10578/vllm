@@ -108,13 +108,4 @@ export R4D_ATTN_FP8="${R4D_ATTN_FP8:-0}"
 export RADIANCE_FAST_DRAFT="${RADIANCE_FAST_DRAFT:-0}"
 export RADIANCE_RUN_BWTEST="${RADIANCE_RUN_BWTEST:-1}"
 
-# --- TP=4 all-reduce -------------------------------------------------------------
-# Recursive doubling over the shipped 2-rank one-shot kernel (radiance_allreduce.py):
-# two rounds of 2-rank all-reduce instead of RCCL's 6-hop ring. Measured on 4x R9700:
-#   decode  1 req  35.4 -> 35.9 tok/s (+1.6%),  16 req  35.7 -> 37.8 tok/s (+6.1%)
-#   prefill       unchanged (the gate keeps prefill-sized messages on RCCL)
-# Cost: the reduction order differs from RCCL's ring, so results differ by <=1 bf16
-# ulp. Deterministic, but greedy text can diverge on a token (~1 in 3 prompts in a
-# 3-prompt spot check). Off by default; set to 1 to take the ~6% at high concurrency.
-export RADIANCE_USE_R4D_AR4="${RADIANCE_USE_R4D_AR4:-0}"
 

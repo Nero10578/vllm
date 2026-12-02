@@ -64,83 +64,24 @@ cache at ~90 KB/token per request, only ~1.9 concurrent 100k requests fit.
 | attention (50 sliding + 10 full) | < 20 ms | 3% | at *short* prompts only - see below |
 | unattributed (launch gaps, cold clocks, dispatch) | ~165 ms | 26% | residual |
 
-### All-reduce: RCCL is at its ceiling, but a 2-round tree beats it for decode
+### All-reduce: RCCL is at its ceiling and a custom collective does not help
+
 RCCL ring: 13.1 GB/s, and no knob moves it: `NCCL_MIN_NCHANNELS` 1..32 -> 13.0-13.3
 GB/s, `NCCL_PROTO` Simple 13.0 / LL128 13.1 / LL 1.0, `NCCL_ALGO` Ring 13.0 /
-Tree 9.3. P2P is direct (`isAllDirectP2p 1`, `via P2P/IPC`), and a raw peer copy
+Tree 9.3. P2P is direct (`isAllDirectP2p 1`, `via P2P/IPC`) and a raw peer copy
 reaches 26 GB/s one-way, so the ring is at ~76% of the link.
 
-Because a 4-rank ring needs 6 sequential hops, the *decode*-sized reduction is
-pure latency: [1,5376] = 10.5 KiB costs 45-56 us in every configuration above.
-Recursive doubling (pair (r, r^1) then (r, r^2), each a shipped 2-rank one-shot
-kernel) needs 2 hops and 2x the per-rank bytes, so it wins small and loses large:
-
-| message | RCCL | 2-round tree | |
-|---|---|---|---|
-| [1,5376] 10.5 KiB | 56 us | 13 us | 4.2x |
-| [16,5376] 168 KiB | 60 us | 34 us | 1.9x |
-| [32,5376] 336 KiB | 70 us | 54 us | 1.3x |
-| [64,5376] 672 KiB | 93 us | 106 us | 0.9x |
-| [2048,5376] 21 MiB | 1684 us | 3013 us | 0.56x |
-
-End-to-end (512-token prompt, 128 out, same session, A/B):
-
-| concurrency | RCCL | 2-round tree | |
-|---|---|---|---|
-| 1 | 35.36 tok/s | 35.93 | +1.6% |
-| 2 | 33.96 | 35.27 | +3.9% |
-| 8 | 31.30 | 31.73 | +1.4% |
-| 16 | 35.66 (571 agg) | 37.84 (605 agg) | +6.1% |
-
-Prefill is untouched (the 256 KiB gate keeps prefill chunks on RCCL). The catch:
-the reduction order is a tree, not RCCL's ring, so results differ by <=1 bf16 ulp
-- deterministic, but greedy text diverged on 1 of 3 chat prompts (one word).
-Hence `RADIANCE_USE_R4D_AR4` defaults to 0; see the knob in
-`radiance/radiance-env.sh`.
-
-### Attention backend: AITER unified is a trap on gfx1201 (biggest single win)
-
-The shipped per-kind config sent the 50 sliding-window layers to `TRITON_ATTN`
-and the 10 full-attention layers to `ROCM_AITER_UNIFIED_ATTN`. At short prompts
-that choice is invisible (attention is ~3% of the work), which is why it looked
-like a no-op. At long prompts the full-attention layers dominate, and AITER's
-unified kernel (32 heads, head_dim 512, 4 KV heads) is far slower than Triton:
-
-| metric | mixed (AITER full) | all TRITON_ATTN | |
-|---|---|---|---|
-| prefill 65.6k | 34043 ms (1926 tok/s) | **28533 (2298)** | +19.3% |
-| prefill 100.0k | 67132 ms (1490) | **54116 (1849)** | +24.1% |
-| prefill 595 / 2137 | 152.6 / 513.5 ms | 153.1 / 513.6 | unchanged |
-| decode 512 ctx, conc 1 | 36.31 tok/s (ITL 27.76) | **50.53 (20.10)** | +39.2% |
-| decode 512 ctx, conc 16 | 606 tok/s agg | 622 agg | +2.6% |
-| decode 62k ctx, conc 1 | 30.06 (ITL 38.00) | **38.20 (29.91)** | +27.1% |
-| decode 95k ctx, conc 1 | 28.20 (ITL 40.52) | **33.68 (33.92)** | +19.4% |
-| LoRA decode 512, conc 1 | - | 41.16 tok/s (ITL 24.68) | - |
-
-`--attention-config '{"backend": "ROCM_AITER_UNIFIED_ATTN"}'` for *all* layers is
-not even valid for this model: it fails at startup with
-"partial multimodal token full attention not supported". Triton handles both
-kinds, so the serve script now runs `{"backend": "TRITON_ATTN"}`.
-
-Output is not bit-identical to the old config (different attention kernel);
-2 of 3 chat prompts differed in wording, both coherent.
-
-### `--fully-sharded-loras`: measured slower, keep it off
-
-With TP=4 and rank 128 (so 32 rank columns per rank) the fully sharded path adds
-a reduction per adapted layer, which this PCIe box cannot absorb. A/B, same
-protocol, mbt=4096, TRITON_ATTN, adapter LuneLight r128:
-
-| metric | sharded off | `--fully-sharded-loras` | |
-|---|---|---|---|
-| LoRA decode 512 ctx, conc 1 | 41.22 tok/s (ITL 24.65 ms) | 35.50 (28.39) | -13.9% |
-| LoRA decode 512 ctx, conc 16 | 491 tok/s agg (ITL 37.08) | 421 (38.42) | -14.3% |
-| LoRA prefill 556 tok | 169.1 ms (3288 tok/s) | 184.7 (2988) | -9.1% |
-| LoRA prefill 4134 tok | 1245.2 ms (3320) | 1302.3 (3177) | -4.3% |
-| base decode (no adapter) | 50.55 tok/s | 43.64 | -13.7% |
-
-Baseline repeated twice (41.22/41.19 tok/s, 491/490 tok/s agg) so the delta is
-not drift. Shipped config keeps the flag off.
+A 4-rank recursive-doubling all-reduce was implemented (two rounds of the
+shipped 2-rank one-shot kernel) and then removed again: it is 4.2x faster as an
+isolated collective for [1,5376] (13 vs 56 us) but that never reaches the served
+path. Instrumentation proved the served reduction is always a padded bucket
+message - [16,5376] = 172 KiB at 512 ctx, [32,5376] = 344 KiB at long context -
+never the 10.5 KiB case, and at those sizes the tree's 2x bytes cancel its saved
+hops. A/B with the path provably active: LoRA decode 41.19 -> 41.25 tok/s
+(conc 1), 491 -> 491 agg (conc 16), base 50.48 -> 50.56, 62k ctx 38.20 -> 38.20,
+95k 33.68 -> 34.86, 2x62k agg 69.11 -> 69.22, 4x32k agg 157.07 -> 153.50 - all
+inside noise. The standalone bench pays host launch overhead per call that a
+graph-captured step does not, which is why it overstated RCCL's cost.
 
 ### Earlier dead ends that may not have been dead ends
 `MAX_BATCHED_TOKENS` and `ATTN_CONFIG` were passed to `./watcher.sh --daemon` in
