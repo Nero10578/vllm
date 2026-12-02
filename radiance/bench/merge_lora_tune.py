@@ -8,6 +8,7 @@ entry and only replacing the measured (num_slices, m, k, n) leaves.
 """
 import argparse
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -22,8 +23,8 @@ def load(path: Path) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--results", default="/home/arli/vllm-amd/bench/lora_tune.jsonl")
-    ap.add_argument("--tune-dir", default="/home/arli/vllm-amd/tune")
+    ap.add_argument("--results", default=str(Path(__file__).resolve().parent / "lora_tune.jsonl"))
+    ap.add_argument("--tune-dir", default=os.environ.get("VLLM_TUNED_CONFIG_FOLDER", "."))
     ap.add_argument("--backup-suffix", default=".orig")
     ap.add_argument("--out-dir", default="", help="optional second copy location")
     ap.add_argument("--max-loras-keys", default="3",

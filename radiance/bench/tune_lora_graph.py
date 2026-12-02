@@ -11,6 +11,7 @@ import argparse
 import itertools
 import json
 import sys
+from pathlib import Path
 
 import torch
 
@@ -136,7 +137,7 @@ def main():
     ap.add_argument("--m", type=int, default=1)
     ap.add_argument("--max-loras", type=int, default=4)
     ap.add_argument("--top", type=int, default=5)
-    ap.add_argument("--json", default="")
+    ap.add_argument("--json", default=str(Path(__file__).resolve().parent / "lora_tune.jsonl"))
     args = ap.parse_args()
     dev = "cuda:0"
     dt = torch.bfloat16

@@ -1,0 +1,18 @@
+{"kind": "shrink", "hidden": 5376, "slices": 3, "m": 1, "us": 14.133616288503012, "cfg": {"block_m": 32, "block_n": 32, "block_k": 128, "split_k": 8, "num_warps": 8, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 5376, "slices": 2, "m": 1, "us": 12.732917070388794, "cfg": {"block_m": 32, "block_n": 16, "block_k": 256, "split_k": 8, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 5376, "slices": 1, "m": 1, "us": 10.677550236384075, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "split_k": 16, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 2048, "slices": 1, "m": 1, "us": 8.962849775950113, "cfg": {"block_m": 16, "block_n": 16, "block_k": 256, "split_k": 8, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 4096, "slices": 1, "m": 1, "us": 9.69220002492269, "cfg": {"block_m": 16, "block_n": 16, "block_k": 256, "split_k": 8, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "expand", "hidden": 2048, "slices": 3, "m": 1, "us": 8.266833424568176, "cfg": {"block_m": 16, "block_n": 64, "block_k": 16, "num_warps": 4, "num_stages": 3, "num_ctas": 1}}
+{"kind": "expand", "hidden": 4096, "slices": 3, "m": 1, "us": 9.10484989484151, "cfg": {"block_m": 16, "block_n": 128, "block_k": 32, "num_warps": 8, "num_stages": 2, "num_ctas": 1}}
+{"kind": "expand", "hidden": 5376, "slices": 2, "m": 1, "us": 9.240849812825521, "cfg": {"block_m": 16, "block_n": 64, "block_k": 32, "num_warps": 4, "num_stages": 2, "num_ctas": 1}}
+{"kind": "expand", "hidden": 5376, "slices": 1, "m": 1, "us": 6.280800203482309, "cfg": {"block_m": 16, "block_n": 64, "block_k": 32, "num_warps": 4, "num_stages": 3, "num_ctas": 1}}
+{"kind": "shrink", "hidden": 5376, "slices": 3, "m": 8, "us": 15.578316648801167, "cfg": {"block_m": 16, "block_n": 16, "block_k": 256, "split_k": 8, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 5376, "slices": 2, "m": 8, "us": 13.606266180674234, "cfg": {"block_m": 16, "block_n": 16, "block_k": 256, "split_k": 8, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 5376, "slices": 1, "m": 8, "us": 10.41153371334076, "cfg": {"block_m": 16, "block_n": 64, "block_k": 256, "split_k": 8, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 2048, "slices": 1, "m": 8, "us": 9.142183264096579, "cfg": {"block_m": 16, "block_n": 32, "block_k": 256, "split_k": 4, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "shrink", "hidden": 4096, "slices": 1, "m": 8, "us": 9.468849500020344, "cfg": {"block_m": 16, "block_n": 16, "block_k": 256, "split_k": 4, "num_warps": 4, "num_stages": 2, "num_ctas": 1, "group_size_m": 8}}
+{"kind": "expand", "hidden": 2048, "slices": 3, "m": 8, "us": 8.2095002134641, "cfg": {"block_m": 32, "block_n": 64, "block_k": 32, "num_warps": 8, "num_stages": 3, "num_ctas": 1}}
+{"kind": "expand", "hidden": 4096, "slices": 3, "m": 8, "us": 9.806849559148153, "cfg": {"block_m": 16, "block_n": 64, "block_k": 32, "num_warps": 4, "num_stages": 2, "num_ctas": 1}}
+{"kind": "expand", "hidden": 5376, "slices": 2, "m": 8, "us": 8.898183703422546, "cfg": {"block_m": 16, "block_n": 128, "block_k": 32, "num_warps": 8, "num_stages": 2, "num_ctas": 1}}
+{"kind": "expand", "hidden": 5376, "slices": 1, "m": 8, "us": 6.748133401075998, "cfg": {"block_m": 16, "block_n": 128, "block_k": 32, "num_warps": 4, "num_stages": 2, "num_ctas": 1}}
