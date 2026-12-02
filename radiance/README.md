@@ -28,6 +28,7 @@ in-tree). This directory supplies the rest of what the vllm-radiance image suppl
 | `pth`-based amdsmi startup hook | `radiance_amdsmi.pth`, `radiance_amdsmi.py` | `bootstrap.sh` |
 | General-plugin entry point (`radiance = radiance_kernels:install_all`) | `patches/install_radiance_hooks.py` | `bootstrap.sh` |
 | Tuned FP8 / MoE / MXFP4 configs | `radiance/configs/{fp8,moe,mxfp4}` | `bootstrap.sh` |
+| Rust frontend binary (`vllm/vllm-rs`) | `rust/` (gitignored artifact) | `bootstrap.sh` (`RADIANCE_SKIP_RUST=1` to skip) |
 | Tuned Punica LoRA shrink/expand configs | `radiance/configs/lora` | `radiance/install_tuned_configs.sh` (renames for the local device, then copies into `VLLM_TUNED_CONFIG_FOLDER`) |
 | `libr4d` gfx1201 kernel library (`r4d.so`) | pinned source + `patches/r4d_radiance_extras.patch` | `bootstrap.sh` |
 | MXFP4/W4A8 HIP extension (`radiance_mxfp4_fp8.so`) | `radiance_mxfp4_fp8.hip` | `bootstrap.sh` |
@@ -60,7 +61,9 @@ Useful knobs: `RADIANCE_VENV`, `RADIANCE_STACK_MODE=amd-wheel|auto|skip`,
 `RADIANCE_ROCM_ROOT` (defaults to the newest `/opt/rocm/core-10.*`, i.e. `/opt/rocm/core-10.1` on
 current hosts), `RADIANCE_ROCM_HOME` (root with `lib/cmake/hip-lang`, auto-detected),
 `RADIANCE_ROCM_WHEEL_TAG` (default `rocm10.1.0`), `RADIANCE_TORCH_BACKEND`,
-`RADIANCE_INSTALL_MODE=editable|wheel`, `RADIANCE_INSTALL_AITER=1` (+ `RADIANCE_AITER_VERSION`,
+`RADIANCE_SKIP_RUST=1` (leave out the Rust frontend, then do not set
+`VLLM_USE_RUST_FRONTEND=1`), `RADIANCE_INSTALL_MODE=editable|wheel`,
+`RADIANCE_INSTALL_AITER=1` (+ `RADIANCE_AITER_VERSION`,
 `RADIANCE_AITER_COMMIT`, `RADIANCE_AITER_SPEC`), `RADIANCE_R4D_DIR`,
 `RADIANCE_SKIP_{DEPS,FORK,R4D,HIPEXT,PATCHES,CONFIGS,LLVM_LINK,SMOKE}=1`.
 
@@ -150,11 +153,12 @@ The code changes need no new flags: the block-FP8 dispatch and the preshuffle ga
 - `RADIANCE_INSTALL_AITER=1`: the preshuffle GEMM and the AITER unified-attention backend come
   from AITER. Without it the guards skip those paths (no crash, no gain).
 - The Rust frontend `vllm/vllm-rs` is **gitignored** and produced by cargo (toolchain pinned in
-  `rust-toolchain.toml`, 1.95) as an *optional* `setup.py` step. Install rustup/cargo first and
-  build with `VLLM_REQUIRE_RUST_FRONTEND=1` so a missing toolchain fails loudly instead of
-  silently omitting the binary. Otherwise drop `VLLM_USE_RUST_FRONTEND=1` from the serve script:
-  it raises `FileNotFoundError: VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was not
-  found` at startup.
+  `rust-toolchain.toml`, 1.95) as an *optional* `setup.py` step, so a build without cargo silently
+  ships without it. `bootstrap.sh` now builds it explicitly (`tools/build_rust.sh`, which installs
+  the pinned toolchain through rustup) and fails the bootstrap if that fails; the smoke test
+  reports `vllm-rs: present|MISSING`. Skip it with `RADIANCE_SKIP_RUST=1`, in which case drop
+  `VLLM_USE_RUST_FRONTEND=1` from the serve script (it raises `FileNotFoundError:
+  VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was not found` at startup).
 
 **Tuned configs are device-name keyed**
 

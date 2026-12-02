@@ -6,8 +6,9 @@
 # without Docker. The fork source already carries the radiance vLLM patches; this
 # script supplies what vllm-radiance supplied at image build time: the ROCm Python
 # stack, libr4d, the MXFP4/W4A8 HIP extension, the runtime modules, the tuned
-# configs, the out-of-tree patches, the general-plugin entry point, and the amdsmi
-# startup hook.
+# configs, the out-of-tree patches, the general-plugin entry point, the amdsmi startup
+# hook, and the Rust frontend binary (`vllm/vllm-rs`, which is gitignored and built by an
+# optional setup.py step otherwise).
 #
 # The default stack mode mirrors the proven ROCm 10.1 + AMD whl-next flow for
 # gfx1201 (torch 2.14.0+rocm10.1.0), which matches this fork's `torch == 2.14.0`
@@ -75,6 +76,10 @@ SKIP_PATCHES="${RADIANCE_SKIP_PATCHES:-0}"
 SKIP_CONFIGS="${RADIANCE_SKIP_CONFIGS:-0}"
 SKIP_LLVM_LINK="${RADIANCE_SKIP_LLVM_LINK:-0}"
 SKIP_SMOKE="${RADIANCE_SKIP_SMOKE:-0}"
+# The Rust frontend (vllm/vllm-rs) is required by VLLM_USE_RUST_FRONTEND=1, so it is
+# built here by default. Set RADIANCE_SKIP_RUST=1 to leave it out (and then do not
+# set VLLM_USE_RUST_FRONTEND=1 when serving).
+SKIP_RUST="${RADIANCE_SKIP_RUST:-0}"
 
 log()  { printf '\n\033[1;36m== %s ==\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
@@ -480,6 +485,37 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# Rust frontend (vllm/vllm-rs). vllm/vllm-rs is gitignored and setup.py declares it as
+# an *optional* setuptools-rust extension, so a build that lacks cargo silently ships
+# without it; VLLM_USE_RUST_FRONTEND=1 then dies at serve time with
+# "VLLM_RUST_FRONTEND_PATH=auto but the vllm-rs binary was not found". Build it
+# explicitly: tools/build_rust.sh installs the toolchain pinned in rust-toolchain.toml
+# (via rustup, including rustup itself) and runs tools/build_rust.py.
+if [ "$SKIP_RUST" != "1" ]; then
+  log "rust frontend (vllm-rs)"
+  if [ ! -f "$ROOT/tools/build_rust.sh" ]; then
+    die "$ROOT/tools/build_rust.sh not found; set RADIANCE_SKIP_RUST=1 to skip the rust frontend"
+  fi
+  # build_rust.sh shells out to `python3 tools/build_rust.py`, which needs setuptools,
+  # setuptools-rust and setuptools-scm: run it with the venv first on PATH so those come
+  # from the environment the deps phase installed, not from the system python.
+  if ! PATH="$VENV/bin:$PATH" bash "$ROOT/tools/build_rust.sh" --release; then
+    die "rust frontend build failed. Install rustup/cargo (https://rustup.rs) and re-run,
+     or set RADIANCE_SKIP_RUST=1 and drop VLLM_USE_RUST_FRONTEND=1 from the serve script."
+  fi
+  # build_rust.py always writes ROOT/vllm/vllm-rs; a wheel install loads the copy inside
+  # site-packages, so mirror it there when the two differ.
+  RUST_BIN="$ROOT/vllm/vllm-rs"
+  [ -x "$RUST_BIN" ] || die "rust frontend build reported success but $RUST_BIN is missing"
+  if [ "$VLLM_PKG" != "$ROOT" ] && [ ! -x "$VLLM_PKG/vllm/vllm-rs" ]; then
+    install -m 0755 "$RUST_BIN" "$VLLM_PKG/vllm/vllm-rs" || warn "could not copy vllm-rs into $VLLM_PKG/vllm"
+  fi
+  echo "rust frontend: $RUST_BIN ($(( $(stat -c%s "$RUST_BIN") / 1048576 )) MiB)"
+else
+  log "rust frontend skipped (RADIANCE_SKIP_RUST=1); do not set VLLM_USE_RUST_FRONTEND=1"
+fi
+
+# -----------------------------------------------------------------------------
 # radiance is installed through vLLM's native general-plugin entry point
 # (`radiance = radiance_kernels:install_all`), not by patching vllm/plugins/__init__.py.
 # Run this unconditionally: without the dist-info entry point the runtime hooks
@@ -508,6 +544,9 @@ try:
     print("radiance runtime modules OK")
 except Exception as e:
     print("radiance runtime modules FAILED:", e)
+import os
+rs = os.path.join(os.path.dirname(vllm.__file__), "vllm-rs")
+print("vllm-rs:", "present" if os.access(rs, os.X_OK) else f"MISSING at {rs} (VLLM_USE_RUST_FRONTEND=1 will fail)")
 try:
     from importlib.metadata import entry_points
     eps = [e.name for e in entry_points(group="vllm.general_plugins")]
