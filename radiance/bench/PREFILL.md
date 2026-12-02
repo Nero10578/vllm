@@ -188,3 +188,44 @@ Conclusion: no instruction-level gap. The remaining prefill cost is
   Always use a unique nonce per request (as `bench_prefill.py` does).
 * Do not run GEMM/all-reduce microbenchmarks while the server is up: 30 GB of
   32 GB is already resident, and one sweep took the whole server down.
+
+## Session log: what was tried after the attention switch (and what it means)
+
+1. **split-KV softmax segments (gfx1201 gate, 64 default)** — swept 32 and 128:
+   | segments | decode 62k | decode 100k |
+   |---|---|---|
+   | 32 | 40.80 tok/s (28.00 ms) | 37.78 (30.24) |
+   | 64 (shipped) | 42.72 (26.74) | 40.76 (28.03) |
+   | 128 | 42.42 (26.93) | 40.42 (28.26) |
+   64 stays. (Short-context decode is unaffected by this knob.)
+
+2. **Chunk size at 100k, current build**: mbt=8192 vs 16384 at 65.5k prompt:
+   28645 vs 28704 ms (2289 vs 2285 tok/s); 100k with 16384: 54266 ms (1844).
+   i.e. still ~1%, so mbt is a latency-vs-concurrency knob, not a throughput one.
+
+3. **FP8 block-GEMM configs: only extend ABOVE the largest existing key.**
+   The model only uses six GEMM shapes (they are fused):
+   `4096x5376` sliding QKV, `5120x5376` full-attn QKV, `10752x5376` gate_up,
+   `5376x5376` down, `5376x2048` sliding o, `5376x4096` full o.
+   Tuning *decode-range* keys (M=1..8 for 4096/10752/5376, M=16..64 for 5376x2048)
+   made the standalone kernel 1.05-1.58x faster but **regressed single-request
+   decode by 20% (46.6 -> 37.2 tok/s)** in the server, and `5120x5376` prefill
+   keys (M>=128) bought only +0.4-0.7%. Reverted. Rule: the shipped table plus
+   the nearest-key fallback is already the right choice; microbench results for
+   these bandwidth-bound tiles do not transfer to the served step.
+
+4. **LoRA cost is context-independent**: decode overhead vs base is a flat
+   4.5-4.9 ms/step at 512 ctx, 62k and 100k (24.6 vs 20.1 ms; 31.6 vs 26.7;
+   32.9 vs 27.1), i.e. ~420 Punica shrink/expand launches per step, not KV work.
+   LoRA prefill at 100k is 56.6 s vs 54.3 s base (+4%).
+
+5. **Elementwise fusion (RMSNorm + per-token-group FP8 quant)**: the fused kernel
+   in `vllm/models/qwen3_5/nvidia/ops/fused_norm_quant.py` has static-fp8,
+   dynamic-per-*token* and NVFP4 epilogues; this model quantizes per 128-element
+   *group*, so it needs a new epilogue. Ceiling: one saved pass over
+   [tokens, hidden] per norm point ~= 0.3% of a prefill chunk, so not worth it.
+
+6. **KV/concurrency at 100k, bf16 KV only** (fp8 KV excluded by policy): ~124 KB
+   of KV per token, so `--kv-cache-memory 17e9` (the production max, image
+   requests need the rest) holds ~137k tokens = 1 concurrent 100k request plus
+   ~37k. Two concurrent 100k requests are not possible on 32 GB cards with bf16.
