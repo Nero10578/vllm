@@ -37,7 +37,50 @@ nothing either — so chunking and attention are *not* where prefill time goes.
 | attention (50 sliding + 10 full) | < 20 ms | 3% | backend swap is within noise |
 | unattributed (launch gaps, cold clocks, dispatch) | ~165 ms | 26% | residual |
 
-### All-reduce is at the RCCL ceiling
+### All-reduce: RCCL is at its ceiling, but a 2-round tree beats it for decode
+RCCL ring: 13.1 GB/s, and no knob moves it: `NCCL_MIN_NCHANNELS` 1..32 -> 13.0-13.3
+GB/s, `NCCL_PROTO` Simple 13.0 / LL128 13.1 / LL 1.0, `NCCL_ALGO` Ring 13.0 /
+Tree 9.3. P2P is direct (`isAllDirectP2p 1`, `via P2P/IPC`), and a raw peer copy
+reaches 26 GB/s one-way, so the ring is at ~76% of the link.
+
+Because a 4-rank ring needs 6 sequential hops, the *decode*-sized reduction is
+pure latency: [1,5376] = 10.5 KiB costs 45-56 us in every configuration above.
+Recursive doubling (pair (r, r^1) then (r, r^2), each a shipped 2-rank one-shot
+kernel) needs 2 hops and 2x the per-rank bytes, so it wins small and loses large:
+
+| message | RCCL | 2-round tree | |
+|---|---|---|---|
+| [1,5376] 10.5 KiB | 56 us | 13 us | 4.2x |
+| [16,5376] 168 KiB | 60 us | 34 us | 1.9x |
+| [32,5376] 336 KiB | 70 us | 54 us | 1.3x |
+| [64,5376] 672 KiB | 93 us | 106 us | 0.9x |
+| [2048,5376] 21 MiB | 1684 us | 3013 us | 0.56x |
+
+End-to-end (512-token prompt, 128 out, same session, A/B):
+
+| concurrency | RCCL | 2-round tree | |
+|---|---|---|---|
+| 1 | 35.36 tok/s | 35.93 | +1.6% |
+| 2 | 33.96 | 35.27 | +3.9% |
+| 8 | 31.30 | 31.73 | +1.4% |
+| 16 | 35.66 (571 agg) | 37.84 (605 agg) | +6.1% |
+
+Prefill is untouched (the 256 KiB gate keeps prefill chunks on RCCL). The catch:
+the reduction order is a tree, not RCCL's ring, so results differ by <=1 bf16 ulp
+- deterministic, but greedy text diverged on 1 of 3 chat prompts (one word).
+Hence `RADIANCE_USE_R4D_AR4` defaults to 0; see the knob in
+`radiance/radiance-env.sh`.
+
+### Earlier dead ends that may not have been dead ends
+`MAX_BATCHED_TOKENS` and `ATTN_CONFIG` were passed to `./watcher.sh --daemon` in
+the belief that tmux forwards the caller's environment. It does not: tmux only
+forwards its `update-environment` list, and the detached supervisor is itself a
+new session. Those two experiments (chunk size 2048 vs 4096, all-AITER vs mixed
+attention) therefore ran with unchanged settings and need re-measuring.
+`watcher.sh` now forwards `RADIANCE_*`/`VLLM_*`/`NCCL_*`/`HIP_*`/... through both
+sessions, and `gemma-4-31b.sh` reads `MAX_BATCHED_TOKENS` / `ATTN_CONFIG`.
+
+### All-reduce is at the RCCL ceiling (prefill-sized messages)
 13.1 GB/s, and no knob moves it: `NCCL_MIN_NCHANNELS` 1/2/4/8/16/32 → 13.0-13.3
 GB/s; `NCCL_PROTO` Simple 13.0, LL128 13.1, LL 1.0; `NCCL_ALGO` Ring 13.0,
 Tree 9.3. P2P is direct (`isAllDirectP2p 1`, `via P2P/IPC`, ring nChannels=1),

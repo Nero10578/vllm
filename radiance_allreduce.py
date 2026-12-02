@@ -293,9 +293,19 @@ def install_custom_ar():
         self.radiance_comm = None
         try:
             # only the TP group does custom AR (matches vLLM's own gating)
-            if (getattr(self, "unique_name", "").split(":")[0] == "tp"
-                    and getattr(self, "world_size", 1) == 2):
+            is_tp = getattr(self, "unique_name", "").split(":")[0] == "tp"
+            ws = getattr(self, "world_size", 1)
+            if os.environ.get("RADIANCE_DEBUG_AR_GATE") == "1":
+                _log(f"AR gate: name={getattr(self, 'unique_name', None)!r} ws={ws} "
+                     f"is_tp={is_tp} ar4={os.environ.get('RADIANCE_USE_R4D_AR4')}")
+            if is_tp and ws == 2:
                 comm = RadianceAllreduce(self.cpu_group, self.device)
+                if not comm.disabled:
+                    self.radiance_comm = comm
+            elif is_tp and ws == 4 and os.environ.get("RADIANCE_USE_R4D_AR4", "0") == "1":
+                # TP=4: recursive doubling over the 2-rank one-shot kernel. Wins for
+                # decode-sized messages (10-170 KiB), so the gate is a byte cap.
+                comm = RadianceAllreduce4(self.cpu_group, self.device)
                 if not comm.disabled:
                     self.radiance_comm = comm
         except Exception as e:
@@ -313,3 +323,183 @@ def install_custom_ar():
     CudaCommunicator.all_reduce = _patched_all_reduce
     CudaCommunicator._radiance_ar_patched = True
     _log("fast-reduce hook armed (RADIANCE_USE_R4D_AR=1, all_reduce wrap)")
+
+# ---------------------------------------------------------------------------
+# 4-rank TP path: recursive doubling over the 2-rank one-shot kernel above.
+#
+# RCCL's ring needs 6 sequential hops for 4 ranks, which is why the decode-sized
+# reduction (10.5 KiB) costs ~45 us no matter how the RCCL knobs are set
+# (NCCL_PROTO/ALGO/MIN_NCHANNELS all measured flat). Recursive doubling needs two
+# rounds -- all-reduce inside (r, r^1), then inside (r, r^2) -- each of which is a
+# plain 2-rank all-reduce, so `ar_oneshot_2rank_exact` does the work.
+#
+# 2 steps instead of 6 (latency win) at 2x the message per rank instead of 1.5x
+# (bandwidth loss), so it wins on decode-sized messages and loses once the
+# message is bandwidth-bound. Measured on 4x R9700 (PCIe4 x16):
+#   [1,5376] 10.5 KiB   56 -> 13 us   (4.2x)
+#   [16,5376] 168 KiB   60 -> 34 us   (1.9x)
+#   [32,5376] 336 KiB   70 -> 54 us   (1.3x)
+#   [64,5376] 672 KiB   93 -> 106 us  (0.9x)
+#   [2048,5376] 21 MiB  1684 -> 3013 us (0.56x)
+# hence RADIANCE_AR4_MAX_KB (default 256 = up to 32 decode tokens).
+#
+# Env: RADIANCE_USE_R4D_AR4 (0 = off, opt in via radiance/radiance-env.sh) and
+#      RADIANCE_AR4_MAX_KB (256) size cap,
+#      RADIANCE_AR4_WPB (700) 16B-words per block, RADIANCE_AR4_NT (1024) threads.
+
+class _Pair:
+    """One 2-rank one-shot all-reduce instance between this rank and `partner`."""
+
+    def __init__(self, ext, kernel, device, partner, my_handles, peer_handles,
+                 max_bytes, max_nb, nt, drain, acq):
+        self.kernel = kernel
+        self.partner = partner
+        self.max_bytes = max_bytes
+        self.slot16 = max_bytes // 16
+        self.max_nb = max_nb
+        self.nt = nt
+        self.drain = drain
+        self.acq = acq
+        self.min_nb = int(os.environ.get("RADIANCE_AR4_MIN_NB", "4"))
+        self.words_per_block = int(os.environ.get("RADIANCE_AR4_WPB", "700"))
+
+        sc_ptr, sc_h = my_handles["scratch"]
+        fl_ptr, fl_h = my_handles["flags"]
+        self._scratch = sc_ptr
+        self._flags = fl_ptr
+        self._seq = torch.zeros(max_nb, dtype=torch.int32, device=device)
+        self._peer_scratch = ext.ar_ipc_open(peer_handles["scratch"][1])
+        self._peer_flags = ext.ar_ipc_open(peer_handles["flags"][1])
+
+    def nblocks(self, n16: int) -> int:
+        nb = n16 // self.words_per_block
+        nb = max(self.min_nb, min(self.max_nb, nb))
+        return max(1, min(nb, n16))
+
+    def run(self, inp: torch.Tensor, out: torch.Tensor, stream: int):
+        nbytes = inp.numel() * inp.element_size()
+        self.kernel(
+            self._peer_scratch, self._scratch, self._peer_flags, self._flags,
+            self._seq.data_ptr(), self.slot16,
+            inp.data_ptr(), out.data_ptr(), inp.numel(),
+            _DTYPE_CODE[inp.dtype], stream, self.nblocks(nbytes // 16), self.nt,
+            self.drain, self.acq,
+        )
+
+
+class RadianceAllreduce4:
+    """Drop-in for vLLM's ca_comm/CustomAllreduce on a 4-rank TP group."""
+
+    def __init__(self, group, device):
+        self.disabled = True
+        self.group = group
+        try:
+            self.world_size = dist.get_world_size(group)
+            self.rank = dist.get_rank(group)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"AR4: no process group ({exc!r})")
+            return
+        if self.world_size != 4:
+            return
+        if isinstance(device, int):
+            device = torch.device(f"cuda:{device}")
+        self.device = device
+
+        try:
+            import r4d as ext
+
+            self._ext = ext
+            name = ext.select("allreduce", world_size=2, exact=1, dtype="bf16")
+            if name is None:
+                raise RuntimeError("no exact 2-rank all-reduce kernel in this build")
+            kernel = getattr(ext, name)
+            max_nb = min(24, int(ext.AR_MAX_BLOCKS))
+        except Exception as exc:  # noqa: BLE001
+            _log(f"AR4 disabled: kernel unavailable ({exc!r})")
+            return
+
+        cap_kb = int(os.environ.get("RADIANCE_AR4_MAX_KB") or 256)
+        max_bytes = (min(_MAX_BYTES, cap_kb * 1024) // 16) * 16
+        self.max_bytes = max_bytes
+        self.nt = int(os.environ.get("RADIANCE_AR4_NT", "1024"))
+        self.max_nb = int(os.environ.get("RADIANCE_AR4_MAX_NB", "24"))
+        self.max_nb = min(self.max_nb, max_nb)
+        self.drain = 3
+        self.acq = 0
+
+        torch.cuda.set_device(device)
+        mine = {}
+        try:
+            for tag in ("a", "b"):
+                sc_ptr, sc_h = ext.ar_ipc_alloc(2 * max_bytes, True)
+                fl_ptr, fl_h = ext.ar_ipc_alloc(max_nb * 4, True)
+                mine[tag] = {"scratch": (sc_ptr, sc_h), "flags": (fl_ptr, fl_h)}
+        except Exception as exc:  # noqa: BLE001
+            _log(f"AR4 disabled: IPC alloc failed ({exc!r})")
+            return
+
+        handles = [None] * self.world_size
+        dist.all_gather_object(handles, mine, group=self.group)
+        if any(h is None for h in handles):
+            _log("AR4 disabled: peer handles missing")
+            return
+
+        # recursive doubling for 4 ranks: pair with rank^1, then with rank^2
+        try:
+            self._pairs = [
+                _Pair(ext, kernel, device, self.rank ^ 1, mine["a"],
+                      handles[self.rank ^ 1]["a"], max_bytes, self.max_nb, self.nt,
+                      self.drain, self.acq),
+                _Pair(ext, kernel, device, self.rank ^ 2, mine["b"],
+                      handles[self.rank ^ 2]["b"], max_bytes, self.max_nb, self.nt,
+                      self.drain, self.acq),
+            ]
+        except Exception as exc:  # noqa: BLE001
+            _log(f"AR4 disabled: opening peer IPC failed ({exc!r})")
+            return
+
+        self._tmp = {}
+        self.disabled = False
+        _log(f"custom all-reduce INSTALLED 4-rank recursive doubling "
+             f"(rank={self.rank} partners={self.rank ^ 1},{self.rank ^ 2} "
+             f"max={max_bytes // 1024}KB nt={self.nt})")
+
+    def should_custom_ar(self, inp: torch.Tensor) -> bool:
+        if self.disabled or not inp.is_cuda or inp.device != self.device:
+            return False
+        if inp.dtype not in _DTYPE_CODE:
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        if nbytes == 0 or nbytes % 16 != 0 or nbytes > self.max_bytes:
+            return False
+        return inp.is_contiguous() and inp.data_ptr() % 16 == 0
+
+    def _tmp_for(self, inp: torch.Tensor) -> torch.Tensor:
+        """Intermediate buffer for round A, cached per size: allocating two tensors
+        per all-reduce is 240 allocator round-trips per decode step, which eats a
+        third of the kernel win. Only `tmp` can be cached (it never escapes), the
+        returned tensor must be fresh."""
+        key = (inp.numel(), inp.dtype)
+        buf = self._tmp.get(key)
+        if buf is None:
+            buf = torch.empty_like(inp)
+            self._tmp[key] = buf
+        return buf
+
+    def custom_all_reduce(self, inp: torch.Tensor):
+        if not self.should_custom_ar(inp):
+            return None
+        with torch.cuda.device(self.device):
+            stream = torch.cuda.current_stream(self.device).cuda_stream
+            tmp = self._tmp_for(inp)
+            out = torch.empty_like(inp)
+            self._pairs[0].run(inp, tmp, stream)
+            self._pairs[1].run(tmp, out, stream)
+        return out
+
+    def capture(self):
+        from contextlib import nullcontext
+
+        # Push model: only the fixed IPC scratch/flags are peer-shared, inputs and
+        # outputs stay local, so nothing needs registering for graph replay.
+        return nullcontext()
