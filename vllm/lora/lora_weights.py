@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections.abc import Callable
 from collections.abc import Sequence as GenericSequence
 from dataclasses import dataclass
 
@@ -311,7 +312,8 @@ class LoRAFullModuleWeights:
     weight: torch.Tensor
     bias: torch.Tensor | None = None
 
-    def pin_memory(self) -> None:
-        self.weight = self.weight.pin_memory()
-        if self.bias is not None:
+    def pin_memory(self, skip: Callable[[torch.Tensor], bool] | None = None) -> None:
+        if self.weight is not None and not (skip is not None and skip(self.weight)):
+            self.weight = self.weight.pin_memory()
+        if self.bias is not None and not (skip is not None and skip(self.bias)):
             self.bias = self.bias.pin_memory()

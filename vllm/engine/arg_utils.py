@@ -677,6 +677,8 @@ class EngineArgs:
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
     max_cpu_loras: int | None = LoRAConfig.max_cpu_loras
+    enable_lora_shared_cache: bool = LoRAConfig.enable_shared_cache
+    lora_shared_cache_dir: str | None = LoRAConfig.shared_cache_dir
     lora_dtype: str | torch.dtype | None = LoRAConfig.lora_dtype
     lora_target_modules: list[str] | None = LoRAConfig.target_modules
     enable_tower_connector_lora: bool = LoRAConfig.enable_tower_connector_lora
@@ -1619,6 +1621,14 @@ class EngineArgs:
             **lora_kwargs["enable_tower_connector_lora"],
         )
         lora_group.add_argument("--max-cpu-loras", **lora_kwargs["max_cpu_loras"])
+        lora_group.add_argument(
+            "--enable-lora-shared-cache",
+            **lora_kwargs["enable_shared_cache"],
+        )
+        lora_group.add_argument(
+            "--lora-shared-cache-dir",
+            **lora_kwargs["shared_cache_dir"],
+        )
         lora_group.add_argument(
             "--fully-sharded-loras", **lora_kwargs["fully_sharded_loras"]
         )
@@ -2715,6 +2725,8 @@ class EngineArgs:
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,
+                enable_shared_cache=self.enable_lora_shared_cache,
+                shared_cache_dir=self.lora_shared_cache_dir,
                 lora_dtype=self.lora_dtype,
                 target_modules=self.lora_target_modules,
                 enable_tower_connector_lora=self.enable_tower_connector_lora,

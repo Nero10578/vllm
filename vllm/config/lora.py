@@ -42,6 +42,16 @@ class LoRAConfig:
     max_cpu_loras: int | None = None
     """Maximum number of LoRAs to store in CPU memory. Must be >= than
     `max_loras`."""
+    enable_shared_cache: bool = False
+    """If True, share CPU LoRA adapter tensors between co-located worker
+    processes using a host shared-memory cache. This reduces host memory when
+    running data parallel, tensor parallel, or multiple vLLM processes on the
+    same host. GPU LoRA slots remain private to each worker."""
+    shared_cache_dir: str | None = None
+    """Directory for the shared LoRA cache. Defaults to a per-user directory
+    under /dev/shm on Linux, or the system temporary directory otherwise. The
+    directory must be local to the host and visible to every worker process
+    that should share adapters."""
     lora_dtype: torch.dtype | LoRADType = "auto"
     """Data type for LoRA. If auto, will default to base model dtype."""
     target_modules: list[str] | None = None
@@ -100,6 +110,8 @@ class LoRAConfig:
         ignored_factors = {
             # Runtime/placement only; does not affect compiled graph
             "max_cpu_loras",
+            "enable_shared_cache",
+            "shared_cache_dir",
             "default_mm_loras",
             "specialize_active_lora",
         }

@@ -127,9 +127,12 @@ class LoRAModel:
         model_vocab_size: int | None = None,
         weights_mapper: WeightsMapper | None = None,
         skip_prefixes: list[str] | None = None,
+        pin_memory_override: bool | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a dictionary of tensors."""
         pin_memory = str(device) == "cpu" and PIN_MEMORY
+        if pin_memory_override is not None:
+            pin_memory = pin_memory and pin_memory_override
 
         modules_to_save_names = peft_helper.modules_to_save or []
         full_parameters: dict[str, dict[str, torch.Tensor]] = {}
@@ -208,6 +211,7 @@ class LoRAModel:
         skip_prefixes: list[str] | None = None,
         moe_ep_spec: MoEEPLoadSpec | None = None,
         unsupported_lora_modules: set[str] | None = None,
+        pin_memory_override: bool | None = None,
     ) -> "LoRAModel":
         """Create a LoRAModel from a local checkpoint.
 
@@ -235,6 +239,8 @@ class LoRAModel:
             unsupported_lora_modules: Full names of model layers that match
                 expected_lora_modules but are not wrapped by LoRA, such as
                 BERT's pooler.dense. LoRA weights on them are unexpected.
+            pin_memory_override: If False, skip pinning the loaded CPU tensors.
+                The adapter manager pins the final tensors later.
 
         Returns:
             Loaded LoRA Model.
@@ -331,4 +337,5 @@ class LoRAModel:
             model_vocab_size=model_vocab_size,
             weights_mapper=weights_mapper,
             skip_prefixes=skip_prefixes,
+            pin_memory_override=pin_memory_override,
         )
