@@ -134,10 +134,11 @@ not share host memory.
 
 Cache files are removed when the last local process that has the adapter
 registered releases it, so unloading an adapter reclaims its shared host
-memory like the non-shared path. If a process is killed, a stale file may
-remain; remove it manually or clear the cache directory. `max_cpu_loras`
-still bounds each worker's adapter metadata; the shared cache is bounded by
-the union of adapters registered by co-located processes.
+memory like the non-shared path. On startup, vLLM also sweeps the cache
+directory and removes files that no running process has locked, plus stale
+temporary files left by crashed writers. `max_cpu_loras` still bounds each
+worker's adapter metadata; the shared cache is bounded by the union of
+adapters registered by co-located processes.
 
 ## Dynamically serving LoRA Adapters
 

@@ -5,6 +5,7 @@ import gc
 import multiprocessing as mp
 import os
 import sys
+import time
 
 import pytest
 import torch
@@ -94,6 +95,39 @@ def test_shared_cache_file_is_removed_after_last_reference(tmp_path):
     del model
     gc.collect()
     assert not os.path.exists(path)
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="startup sweeping uses POSIX flock",
+)
+def test_startup_sweep_removes_only_unused_files(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    stale = cache_dir / "lora-stale.mmap"
+    fresh = cache_dir / "lora-fresh.mmap"
+    stale_tmp = cache_dir / "lora-stale.mmap.123.abc.tmp"
+    stale.write_bytes(b"stale")
+    fresh.write_bytes(b"fresh")
+    stale_tmp.write_bytes(b"stale-tmp")
+    old = time.time() - 7200
+    os.utime(stale, (old, old))
+    os.utime(stale_tmp, (old, old))
+
+    first = _cache(tmp_path)
+    assert not stale.exists()
+    assert not stale_tmp.exists()
+    assert fresh.exists()
+
+    model = first.get_or_load("active", 1, lambda: _make_adapter(1))
+    assert model is not None
+    active_path = first._path("active")
+    assert os.path.exists(active_path)
+    os.utime(active_path, (old, old))
+
+    # A second startup must not delete a file another process/worker has open.
+    _cache(tmp_path)
+    assert os.path.exists(active_path)
 
 
 def test_shared_cache_packed_layer_roundtrip(tmp_path):

@@ -67,6 +67,8 @@ _TENSOR_ALIGN = 256
 _WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin", "adapter_model.pt")
 _DEFAULT_WAIT_SECONDS = 600.0
 _POLL_INTERVAL_SECONDS = 0.05
+_STALE_ENTRY_GRACE_SECONDS = 60.0
+_STALE_TMP_GRACE_SECONDS = 3600.0
 
 # O_CLOEXEC is missing on some platforms.
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -667,10 +669,82 @@ class SharedLoRACache:
             )
             self.enabled = False
             self.cache_dir = None
+            return
+
+        with contextlib.suppress(Exception):
+            self._sweep_stale_entries()
 
     @property
     def supports(self) -> bool:
         return self.enabled and self.cache_dir is not None
+
+    def _sweep_stale_entries(self) -> None:
+        """Remove cache files no running process is currently locking."""
+        if fcntl is None or self.cache_dir is None:
+            return
+
+        now = time.time()
+        removed = 0
+        try:
+            names = os.listdir(self.cache_dir)
+        except OSError:
+            return
+
+        for name in names:
+            path = os.path.join(self.cache_dir, name)
+            if name.startswith("lora-") and name.endswith(".tmp"):
+                try:
+                    if now - os.stat(path).st_mtime < _STALE_TMP_GRACE_SECONDS:
+                        continue
+                    os.unlink(path)
+                    removed += 1
+                except OSError:
+                    continue
+                continue
+
+            if not (name.startswith("lora-") and name.endswith(".mmap")):
+                continue
+
+            try:
+                initial = os.stat(path)
+                if now - initial.st_mtime < _STALE_ENTRY_GRACE_SECONDS:
+                    continue
+                stat_key = SharedLoRAEntry._stat_key(initial)
+                fd = os.open(path, os.O_RDONLY | _O_CLOEXEC)
+            except OSError:
+                continue
+
+            try:
+                try:
+                    if SharedLoRAEntry._stat_key(os.fstat(fd)) != stat_key:
+                        continue
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    continue
+
+                try:
+                    try:
+                        current = SharedLoRAEntry._stat_key(os.stat(path))
+                    except OSError:
+                        continue
+                    if current != stat_key:
+                        continue
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+                        removed += 1
+                finally:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+        if removed:
+            logger.info_once(
+                "Removed %d stale shared LoRA cache file(s) from %s",
+                removed,
+                self.cache_dir,
+            )
 
     def build_key(
         self,
