@@ -102,6 +102,43 @@ curl http://localhost:8000/v1/completions \
     }' | jq
 ```
 
+## Sharing LoRA CPU weights across workers
+
+By default, every worker process loads and pins its own CPU copy of each LoRA
+adapter. With data parallelism, tensor parallelism, or multiple vLLM processes
+on the same host, this duplicates the adapter's host memory once per worker.
+
+Enable the host shared-memory cache to load each adapter once per host and let
+the remaining worker processes map the same tensors:
+
+```bash
+vllm serve meta-llama/Llama-3.2-3B-Instruct \
+    --enable-lora \
+    --lora-modules sql-lora=jeeejeee/llama32-3b-text2sql-spider \
+    --enable-lora-shared-cache
+```
+
+The cache directory defaults to a per-user directory under `/dev/shm` on Linux
+and to the system temporary directory otherwise. Override it with
+`--lora-shared-cache-dir`. The directory must be local to the host and visible
+to every worker process that should share adapters; separate containers need a
+shared `/dev/shm` mount or a common host directory. It must also have room for
+one copy of every adapter you want to keep cached.
+
+The cache stores a single copy of the adapter's CPU tensors. Each worker still
+keeps its own GPU LoRA slots and copies the tensors into those slots, so GPU
+memory usage is unchanged. If the shared region cannot be pinned, vLLM keeps
+using it as pageable memory rather than duplicating it; the host-to-device copy
+may be slower. The cache is per-node: data parallel ranks on different nodes do
+not share host memory.
+
+Cache files are removed when the last local process that has the adapter
+registered releases it, so unloading an adapter reclaims its shared host
+memory like the non-shared path. If a process is killed, a stale file may
+remain; remove it manually or clear the cache directory. `max_cpu_loras`
+still bounds each worker's adapter metadata; the shared cache is bounded by
+the union of adapters registered by co-located processes.
+
 ## Dynamically serving LoRA Adapters
 
 In addition to serving LoRA adapters at server startup, the vLLM server supports dynamically configuring LoRA adapters at runtime through dedicated API endpoints and plugins. This feature can be particularly useful when the flexibility to change models on-the-fly is needed.

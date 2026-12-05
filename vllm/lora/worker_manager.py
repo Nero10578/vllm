@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
@@ -18,10 +19,21 @@ from vllm.lora.model_manager import (
 )
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
+from vllm.lora.shared_cache import SharedLoRACache
 from vllm.lora.utils import get_adapter_absolute_path
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.torch_utils import PIN_MEMORY
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class _AdapterLoadContext:
+    lora_path: str
+    peft_helper: PEFTHelper
+    expected_lora_modules: set[str]
+    hf_to_vllm_mapper: Any | None
+    lora_skip_prefixes: list[str] | None
 
 
 class WorkerLoRAManager:
@@ -51,6 +63,14 @@ class WorkerLoRAManager:
         if lora_config is None:
             raise ValueError("LoRA config must be set for WorkerLoRAManager.")
         self.lora_config: LoRAConfig = lora_config
+        self._model_config = vllm_config.model_config
+        self._shared_lora_cache = SharedLoRACache(lora_config)
+        if self._shared_lora_cache.supports and lora_model_cls is not LoRAModel:
+            logger.warning_once(
+                "Shared LoRA cache is disabled for custom LoRAModel subclasses."
+            )
+            self._shared_lora_cache.enabled = False
+            self._shared_lora_cache.cache_dir = None
 
         # Use get_text_config() in case of multimodal models
         text_config = vllm_config.model_config.hf_config.get_text_config()
@@ -103,61 +123,152 @@ class WorkerLoRAManager:
         self._adapter_manager = lora_manager
         return lora_manager.model
 
+    def _prepare_adapter(self, lora_request: LoRARequest) -> _AdapterLoadContext:
+        supported_lora_modules = self._adapter_manager.supported_lora_modules
+        packed_modules_mapping = self._adapter_manager.packed_modules_mapping
+        expected_lora_lst: list[str] = []
+        for module in supported_lora_modules:
+            if module in packed_modules_mapping:
+                expected_lora_lst.extend(packed_modules_mapping[module])
+            else:
+                expected_lora_lst.append(module)
+            if module == "experts":
+                expected_lora_lst.append(module)
+        expected_lora_modules = set(expected_lora_lst)
+        lora_path = get_adapter_absolute_path(lora_request.lora_path)
+
+        peft_helper = PEFTHelper.from_local_dir(lora_path, self.max_position_embeddings)
+
+        # Validates the LoRA configuration against requirements before
+        # loading weights, throwing an exception if validation fails.
+        peft_helper.validate_legal(self.lora_config)
+
+        # For some models like Qwen2VL, we need to use hf_to_vllm_mapper to ensure
+        # correct loading of lora weights. We only need to know about renames for
+        # this, so we use get_rename_mapper() to ignore stacking and deletions.
+        model = self._adapter_manager.model
+        hf_to_vllm_mapper = getattr(model, "hf_to_vllm_mapper", None)
+        if hf_to_vllm_mapper is not None:
+            hf_to_vllm_mapper = hf_to_vllm_mapper.get_rename_mapper()
+
+        # Get model-defined prefixes to skip during LoRA loading.
+        lora_skip_prefixes = getattr(model, "lora_skip_prefixes", None)
+
+        return _AdapterLoadContext(
+            lora_path=lora_path,
+            peft_helper=peft_helper,
+            expected_lora_modules=expected_lora_modules,
+            hf_to_vllm_mapper=hf_to_vllm_mapper,
+            lora_skip_prefixes=lora_skip_prefixes,
+        )
+
+    def _load_adapter_from_context(
+        self, lora_request: LoRARequest, context: _AdapterLoadContext
+    ) -> LoRAModel:
+        lora = self._lora_model_cls.from_local_checkpoint(
+            context.lora_path,
+            context.expected_lora_modules,
+            peft_helper=context.peft_helper,
+            lora_model_id=lora_request.lora_int_id,
+            device="cpu",
+            dtype=self.lora_config.lora_dtype,
+            model_vocab_size=self.vocab_size,
+            weights_mapper=context.hf_to_vllm_mapper,
+            skip_prefixes=context.lora_skip_prefixes,
+            moe_ep_spec=self._adapter_manager.moe_ep_load_spec,
+            unsupported_lora_modules=self._adapter_manager.unsupported_lora_modules,
+            pin_memory_override=(False if self._shared_lora_cache.supports else None),
+        )
+        # Stamp the on-disk MoE layout onto the loaded model so the
+        # adapter manager can route 3D-format checkpoints through the
+        # 3D->2D conversion when running under the universal 2D wrapper.
+        lora.is_3d_lora_weight = lora_request.is_3d_lora_weight
+        self._adapter_manager._validate_moe_lora_format(lora)
+
+        # Validate classification-head weights.
+        self._adapter_manager._validate_classification_head_lora(lora)
+        return lora
+
+    def _ensure_private_pinned(self, lora: LoRAModel) -> LoRAModel:
+        if getattr(lora, "_shared_cache_entry", None) is not None:
+            return lora
+        if not PIN_MEMORY:
+            return lora
+        for layer in lora.loras.values():
+            if isinstance(layer.lora_a, list):
+                for index in range(len(layer.lora_a)):
+                    if (
+                        layer.lora_a[index] is not None
+                        and not layer.lora_a[index].is_pinned()
+                    ):
+                        layer.lora_a[index] = layer.lora_a[index].pin_memory()
+                    if (
+                        layer.lora_b[index] is not None
+                        and not layer.lora_b[index].is_pinned()
+                    ):
+                        layer.lora_b[index] = layer.lora_b[index].pin_memory()
+            else:
+                if layer.lora_a is not None and not layer.lora_a.is_pinned():
+                    layer.lora_a = layer.lora_a.pin_memory()
+                if layer.lora_b is not None and not layer.lora_b.is_pinned():
+                    layer.lora_b = layer.lora_b.pin_memory()
+        for full_module in lora.modules_to_save.values():
+            full_module.pin_memory()
+        return lora
+
     def _load_adapter(self, lora_request: LoRARequest) -> LoRAModel:
         try:
-            supported_lora_modules = self._adapter_manager.supported_lora_modules
-            packed_modules_mapping = self._adapter_manager.packed_modules_mapping
-            expected_lora_lst: list[str] = []
-            for module in supported_lora_modules:
-                if module in packed_modules_mapping:
-                    expected_lora_lst.extend(packed_modules_mapping[module])
-                else:
-                    expected_lora_lst.append(module)
-                if module == "experts":
-                    expected_lora_lst.append(module)
-            expected_lora_modules = set(expected_lora_lst)
-            lora_path = get_adapter_absolute_path(lora_request.lora_path)
-
-            peft_helper = PEFTHelper.from_local_dir(
-                lora_path, self.max_position_embeddings
+            context = self._prepare_adapter(lora_request)
+            if self._shared_lora_cache.supports:
+                model_config = self._model_config
+                key = self._shared_lora_cache.build_key(
+                    lora_path=context.lora_path,
+                    lora_config=self.lora_config,
+                    model_identity={
+                        "model": str(getattr(model_config, "model", "")),
+                        "revision": getattr(model_config, "revision", None),
+                        "architectures": list(
+                            getattr(model_config, "architectures", None) or []
+                        ),
+                    },
+                    model_class=(
+                        f"{type(self._adapter_manager.model).__module__}."
+                        f"{type(self._adapter_manager.model).__name__}"
+                    ),
+                    expected_lora_modules=context.expected_lora_modules,
+                    skip_prefixes=context.lora_skip_prefixes,
+                    unsupported_lora_modules=(
+                        self._adapter_manager.unsupported_lora_modules
+                    ),
+                    moe_ep_spec=self._adapter_manager.moe_ep_load_spec,
+                    vocab_size=self.vocab_size,
+                    is_3d_lora_weight=lora_request.is_3d_lora_weight,
+                )
+                if key is not None:
+                    try:
+                        cached = self._shared_lora_cache.get_or_load(
+                            key,
+                            lora_request.lora_int_id,
+                            lambda: self._load_adapter_from_context(
+                                lora_request, context
+                            ),
+                        )
+                    except LoRAAdapterNotFoundError:
+                        raise
+                    except Exception as e:
+                        logger.warning_once(
+                            "Shared LoRA cache failed; loading privately: %s", e
+                        )
+                        cached = None
+                    if cached is not None:
+                        cached = self._ensure_private_pinned(cached)
+                        cached.is_3d_lora_weight = lora_request.is_3d_lora_weight
+                        self._adapter_manager._validate_moe_lora_format(cached)
+                        self._adapter_manager._validate_classification_head_lora(cached)
+                        return cached
+            return self._ensure_private_pinned(
+                self._load_adapter_from_context(lora_request, context)
             )
-
-            # Validates the LoRA configuration against requirements before
-            # loading weights, throwing an exception if validation fails.
-            peft_helper.validate_legal(self.lora_config)
-
-            # For some models like Qwen2VL, we need to use hf_to_vllm_mapper to ensure
-            # correct loading of lora weights. We only need to know about renames for
-            # this, so we use get_rename_mapper() to ignore stacking and deletions.
-            model = self._adapter_manager.model
-            hf_to_vllm_mapper = getattr(model, "hf_to_vllm_mapper", None)
-            if hf_to_vllm_mapper is not None:
-                hf_to_vllm_mapper = hf_to_vllm_mapper.get_rename_mapper()
-
-            # Get model-defined prefixes to skip during LoRA loading.
-            lora_skip_prefixes = getattr(model, "lora_skip_prefixes", None)
-
-            lora = self._lora_model_cls.from_local_checkpoint(
-                lora_path,
-                expected_lora_modules,
-                peft_helper=peft_helper,
-                lora_model_id=lora_request.lora_int_id,
-                device="cpu",
-                dtype=self.lora_config.lora_dtype,
-                model_vocab_size=self.vocab_size,
-                weights_mapper=hf_to_vllm_mapper,
-                skip_prefixes=lora_skip_prefixes,
-                moe_ep_spec=self._adapter_manager.moe_ep_load_spec,
-                unsupported_lora_modules=self._adapter_manager.unsupported_lora_modules,
-            )
-            # Stamp the on-disk MoE layout onto the loaded model so the
-            # adapter manager can route 3D-format checkpoints through the
-            # 3D->2D conversion when running under the universal 2D wrapper.
-            lora.is_3d_lora_weight = lora_request.is_3d_lora_weight
-            self._adapter_manager._validate_moe_lora_format(lora)
-
-            # Validate classification-head weights.
-            self._adapter_manager._validate_classification_head_lora(lora)
 
         except FileNotFoundError as e:
             # FileNotFoundError should be raised if both
@@ -168,10 +279,6 @@ class WorkerLoRAManager:
             raise LoRAAdapterNotFoundError(
                 lora_request.lora_name, lora_request.lora_path
             ) from e
-        except Exception as e:
-            raise e
-
-        return lora
 
     def add_dummy_lora(self, lora_request: LoRARequest, rank: int) -> bool:
         if lora_request.lora_int_id in self.list_adapters():
