@@ -53,6 +53,23 @@ _SPEC_3D_BLOCK_M = 128
 _SPEC_3D_NUM_WARPS = 8
 _SPEC_3D_TILE = 16
 
+# Wide prefill: prefill-shaped 2D launches batch several query tokens per
+# program (BLOCK_M = _PREFILL_BLOCK_M) so each K/V tile is reused across query
+# rows. The stock BLOCK_M=16 with a GQA group of 16 runs one token per program.
+# On SM120 the recipe measured up to 3x on 4096-token chunks; the same launch
+# is used on SM86/SM89. Defaults keep the wide launch on and can be tuned or
+# disabled (BLOCK_M 16) per deployment.
+_PREFILL_BLOCK_M = envs.VLLM_DIFFKV_PREFILL_BLOCK_M
+_PREFILL_NUM_WARPS = envs.VLLM_DIFFKV_PREFILL_NUM_WARPS
+# 2 stages matches the default 3 for bf16 and keeps fp8 K/V dequant under the
+# shared-memory limits of 99 KB parts.
+_PREFILL_NUM_STAGES = envs.VLLM_DIFFKV_PREFILL_NUM_STAGES
+_PREFILL_TILE = envs.VLLM_DIFFKV_PREFILL_TILE
+# fp8 K/V tiles are half the size, so global (full-attention) layers fit tile
+# 64; SWA layers keep tile 32 (tile 64 plus sinks exceeds smem).
+_PREFILL_TILE_FP8_GLOBAL = envs.VLLM_DIFFKV_PREFILL_TILE_FP8_GLOBAL
+_PREFILL_MIN_Q = 64
+
 
 @triton.jit
 def kernel_unified_attention_diffkv(
@@ -452,6 +469,17 @@ def unified_attention_diffkv(
         16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
     )
     launch_kw: dict[str, int] = {}
+    prefill_tile: int | None = None
+    if (
+        max_seqlen_q >= _PREFILL_MIN_Q
+        and _PREFILL_BLOCK_M > BLOCK_M
+        and _PREFILL_BLOCK_M % num_queries_per_kv == 0
+    ):
+        BLOCK_M = _PREFILL_BLOCK_M
+        launch_kw["num_warps"] = _PREFILL_NUM_WARPS
+        if _PREFILL_NUM_STAGES > 0:
+            launch_kw["num_stages"] = _PREFILL_NUM_STAGES
+        prefill_tile = _PREFILL_TILE
 
     sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
 
@@ -498,6 +526,10 @@ def unified_attention_diffkv(
     tile_size = 32 if not use_3d else (16 if q.element_size() >= 2 else 32)
     if spec_tile is not None:
         tile_size = spec_tile
+    if prefill_tile is not None and not use_3d:
+        tile_size = prefill_tile
+        if k_descale is not None and sliding_window_val == 0:
+            tile_size = _PREFILL_TILE_FP8_GLOBAL
 
     grid: tuple[Any, ...]
     if use_3d:

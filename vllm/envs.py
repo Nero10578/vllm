@@ -94,6 +94,11 @@ if TYPE_CHECKING:
     VLLM_BATCH_INVARIANT: bool = False
     VLLM_TRITON_USE_TD: bool | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
+    VLLM_DIFFKV_PREFILL_BLOCK_M: int = 128
+    VLLM_DIFFKV_PREFILL_NUM_WARPS: int = 8
+    VLLM_DIFFKV_PREFILL_NUM_STAGES: int = 2
+    VLLM_DIFFKV_PREFILL_TILE: int = 32
+    VLLM_DIFFKV_PREFILL_TILE_FP8_GLOBAL: int = 64
     MAX_JOBS: str | None = None
     NVCC_THREADS: str | None = None
     VLLM_USE_PRECOMPILED: bool = False
@@ -689,6 +694,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Unset disables the check. See `torch.cuda.set_sync_debug_mode`.
     "VLLM_GPU_SYNC_CHECK": env_with_choices(
         "VLLM_GPU_SYNC_CHECK", None, ["warn", "error"]
+    ),
+    # Triton DiffKV wide-prefill launch tuning: BLOCK_M, warps, pipeline
+    # stages and K/V tile size for prefill-shaped 2D launches. The fp8 global
+    # tile applies to full-attention layers with a quantized KV cache.
+    "VLLM_DIFFKV_PREFILL_BLOCK_M": lambda: int(
+        os.getenv("VLLM_DIFFKV_PREFILL_BLOCK_M", "128")
+    ),
+    "VLLM_DIFFKV_PREFILL_NUM_WARPS": lambda: int(
+        os.getenv("VLLM_DIFFKV_PREFILL_NUM_WARPS", "8")
+    ),
+    "VLLM_DIFFKV_PREFILL_NUM_STAGES": lambda: int(
+        os.getenv("VLLM_DIFFKV_PREFILL_NUM_STAGES", "2")
+    ),
+    "VLLM_DIFFKV_PREFILL_TILE": lambda: int(
+        os.getenv("VLLM_DIFFKV_PREFILL_TILE", "32")
+    ),
+    "VLLM_DIFFKV_PREFILL_TILE_FP8_GLOBAL": lambda: int(
+        os.getenv("VLLM_DIFFKV_PREFILL_TILE_FP8_GLOBAL", "64")
     ),
     # Maximum number of compilation jobs to run in parallel.
     # By default this is the number of CPUs
