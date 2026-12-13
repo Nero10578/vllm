@@ -120,11 +120,15 @@ def _a8w4_silu_enabled() -> bool:
     """Opt-in A8W4 (mxfp8 activations) on top of the default A16W4 path.
 
     This model is trained with fp8 activations, so A8W4 is the "native" precision,
-    but it measured 1.6x SLOWER end to end on gfx1201 (2282 vs 3690 tok/s at 32k):
-    the fp8 Triton MoE is slower than bf16 in the matmul itself (1.076 vs 0.720 ms
-    for gate_up at 1024 rows), because fp8 holds almost no throughput advantage on
-    this part, and it adds two quant passes. Kept behind an env flag for accuracy
-    A/Bs only; see radiance/configs/moe-a8w4/gfx1201.json and PREFILL.md.
+    but it measured 1.6x SLOWER end to end on gfx1201 (2282 vs 3690 tok/s at 32k).
+    The GPU itself is not the problem -- a tuned Triton GEMM reaches 227 TFLOPS in
+    fp8 vs 111 in bf16 (2.05x, as specified) -- but a 4-bit-weight MoE cannot use
+    that: no fp8 x fp4 MMA exists, so the kernel must upcast the 4-bit weights (the
+    dominant operand) before any fp8 MMA, and at block_m=32 each expert block
+    streams 1 MB of weights for just 32 rows (~100 FLOP/byte vs a ~200 FLOP/byte
+    bf16 balance point), i.e. the MoE is weight-streaming bound and halving the
+    *activation* operand saves ~10% of the traffic. Kept behind an env flag for
+    accuracy A/Bs; see radiance/configs/moe-a8w4/gfx1201.json and PREFILL.md.
     """
     return os.environ.get("RADIANCE_MXFP4_A8W4_SILU", "0") == "1"
 

@@ -396,35 +396,59 @@ loses 100k KV, so 4096 ships; every expert then owns exactly 128 tokens = four
 `block_m=32` blocks per chunk, and the per-token MoE cost is flat in `mbt`
 (0.888 us/token at 2048, 0.869 at 4096, 0.878 at 8192).
 
-## Round 2: A8W4 (fp8 activations) is *not* a win here -- rejected
+## Round 2: A8W4 (fp8 activations) -- why the GPU's 2x fp8 does not help the MoE
 
 MiMo-V2.6 is trained with fp8 activations, so `moe_gemm_a8w4` (mxfp4 weights x
 mxfp8 activations) is the "native" precision and was expected to be faster (half
-the A-operand bytes). It is not, on gfx1201:
+the activation bytes). It is not, and the reason is *not* that gfx1201 lacks fp8
+throughput:
 
-| | per 1024 rows, one layer | end-to-end 32.8k prefill |
+| dense GEMM, 8192^3, best tile | TFLOPS | % of spec peak |
 |---|---|---|
-| A16W4 (served), best tile | 1.254 ms | 3690 tok/s |
-| A8W4, best tile (`bn=256 bk=64 w4 s2`) | 1.777 ms | 2282 tok/s |
-| A8W4, aiter's gfx1201 fallback | 6.79 ms | -- |
+| bf16, `tile 128x128x64, w8, s2` | 110.8 | 58% of 191.4 |
+| fp8, `tile 128x128x128, w4, s2` | **227.3** | **59% of 382.7** |
+| fp8 / bf16 | **2.05x** | |
 
-Isolated: g1 `1.076` vs `0.720` ms, g2 `0.665` vs `0.533` ms, plus two
-`dynamic_mxfp8_quant` passes (`0.046` + `0.044` ms) -- so the *matmul itself* is
-slower, not just the extra kernels. A dense `torch._scaled_mm` sanity check says
-why: on this part fp8 is only 1.17x bf16 (155 vs 132 TFLOPS at 4096^3) and 0.35x
-at `N=512`, i.e. RDNA4 has almost no fp8 headroom and Triton's lowering for these
-shapes loses what there is. Accuracy is not a reason either: bf16 activations are
-strictly more precise than mxfp8, and the training scheme (per-128 block fp8) is
-not mxfp8 (per-32 with ue8m0 scales) anyway.
+So the 2x is real and Triton can express it (it emits `v_wmma_f32_16x16x16_fp8_fp8`
+on this arch) -- but only with `BLOCK_K=128`; at `BLOCK_K=64` fp8 is *slower* than
+bf16. Watch out for `torch._scaled_mm` as a reference: on gfx1201 it measures
+138.6 TFLOPS (1.07x bf16) because there is no vendor fp8 kernel for this arch --
+hipBLASLt ships no gfx1201 libraries at all and rocBLAS-Tensile has no fp8 type
+for gfx1201, so only Triton (and aiter's Triton kernels) can reach fp8 rate.
 
-The path stays wired up as `RADIANCE_MXFP4_A8W4_SILU=1` for an accuracy A/B
-(`radiance/configs/moe-a8w4/gfx1201.json` holds the measured tiles) but is off by
-default. One trap found on the way: doing gemm1 with `apply_swiglu=True` and then
+In the MoE, two structural things eat that 2x:
+
+1. **No fp8 x fp4 MMA exists.** The kernel has to upcast the 4-bit *weights* --
+   the dominant operand -- before any fp8 MMA. The activation operand is the
+   small one.
+2. **`block_m=32` is weight-streaming bound.** Each expert block streams that
+   expert's 1 MB of mxfp4 weights for 32 tokens: ~100 FLOP/byte against a
+   ~200 FLOP/byte bf16 balance point. Halving the activation operand removes
+   0.13 MB of ~1.3 MB per block, i.e. ~10% of the traffic.
+
+Per-GEMM sweep, 36 tiles per GEMM, `(block_n, block_k, warps, stages)` from
+{128,256,512}x{64,128,256}x{4,8}x{2,3}:
+
+| | g1 (N=512 K=4096) | g2 (N=4096 K=256) | sum | end-to-end 32.8k |
+|---|---|---|---|---|
+| A16W4 best | 0.737 ms `128,128,4,2` | 0.555 ms `128,64,4,3` | **1.292 ms** | **3690 tok/s** |
+| A8W4 best | 1.087 ms `256,64,4,2` | 0.709 ms `256,64,4,2` | 1.796 ms | 2282 tok/s |
+| A16W4 @ block_m=128 | 2.102 | 1.691 | 3.793 | -- |
+| A8W4 @ block_m=128 | 4.783 | 3.039 | 7.823 | -- |
+
+`block_k=128` never wins for the fp8 MoE even where it fits in LDS, and the
+achieved read bandwidth says why: 364 GB/s for A16W4 vs 276 GB/s for A8W4.
+A16W4 also wins on precision (bf16 activations quantize away nothing, and
+training used per-128-block fp8, not mxfp8's per-32 ue8m0), so A16W4 stays and
+the A8W4 path is opt-in only (`RADIANCE_MXFP4_A8W4_SILU=1`) with the measured
+tiles in `radiance/configs/moe-a8w4/gfx1201.json`.
+
+One trap found on the way: doing gemm1 with `apply_swiglu=True` and then
 `dynamic_mxfp8_quant` is *not* equivalent to the shipped helper -- the kernel's
-swiglu takes the gate/up pair from interleaved columns (`tl.split(reshape(N/2,2))`,
-`_swiglu` in `activations.py`) and reading it as `[gate | up]` halves yields
-incoherent text. Only the `fused_clamp_act_mul` path (`[::2]`/`[1::2]`
-de-interleave) is correct.
+swiglu takes the gate/up pair from interleaved columns
+(`tl.split(reshape(N/2, 2))`, `_swiglu` in `activations.py`), so reading gemm1's
+output as `[gate | up]` halves yields incoherent text. Only the
+`fused_clamp_act_mul` path (`[::2]`/`[1::2]` de-interleave) is correct.
 
 ## Round 2: attention at long context (tuned, no gain)
 
