@@ -487,3 +487,56 @@ warp -- does not transfer: at head 192, 16 rows/warp is faster). Nothing is left
 here short of restructuring the kernel (a 192-native head path) or halving the KV
 bytes with an fp8 cache, so `_PREFILL_2D_BY_HEAD` gained no 192 entry; the sweep
 knobs (`RADIANCE_ATTN_PREFILL_CFG`, `RADIANCE_ATTN_PREFILL_FILE`) are kept.
+
+---
+
+# MiMo-V2.6 decode: dflash speculative decoding (TP=8, gfx1201)
+
+The checkpoint ships a dflash draft next to the target weights
+(`$MODEL/dflash`, `DFlashDraftModel`, 5 layers, hidden 4096, block size 8,
+`target_layer_ids [0,11,23,35,47]`, 2.9 GB bf16), so no extra download:
+
+```
+--speculative-config '{"method": "dflash", "model": "$MODEL/dflash", "num_speculative_tokens": 7}'
+```
+
+Decode-only throughput (`radiance/bench/bench_decode.py`, `usage.completion_tokens`
+per request / that request's decode window, warm prefix cache, greedy):
+
+| context | conc | without spec | with dflash n7 | speedup |
+|---|---|---|---|---|
+| 2k | 1 | 74 | **356** | 4.8x |
+| 2k | 2 | 114 | **606** | 5.3x |
+| 2k | 4 | 264 | **977** | 3.7x |
+| 2k | 8 | 456 | **1442** | 3.2x |
+| 2k | 16 | 799 | **1836** | 2.3x |
+| 100k | 1 | 67 | **297** | 4.5x |
+| 100k | 4 | 196 | **665** | 3.4x |
+
+tok/s. Run-to-run spread at a fixed config is +-8% (clock state), the ordering is
+stable. Single stream: 2.8 ms/token (was 13.6). Draft acceptance ~90% per draft
+token (`vllm:spec_decode_num_accepted_tokens_total`), which is why 7 drafts pay:
+a step costs ~1.65x a plain decode step and returns ~7.5 tokens.
+
+Prefill is untouched by the extra hidden-state capture: 32.8k 3657 vs 3690 tok/s,
+100k 3341 vs 3360 (-0.6%, inside noise).
+
+## Costs and caveats
+
+* **KV cache.** The draft plus its graphs come out of the same per-card budget,
+  so `--kv-cache-memory 9663676415` (the pre-dflash value) OOMs at startup. 8 GB
+  fits and gives 1,278,235 tokens = 2.44x a 524k request (was 1.55M = 2.96x).
+* **Greedy output can drift at near-ties.** Speculative verification is exact, so
+  the text matches the target's own greedy output *when the target's logits
+  match* -- but the verify pass runs 8 tokens per sequence instead of 1, and the
+  reduction order in the MoE/all-reduce kernels differs, which flips argmaxes
+  whose top-2 gap is ~0.1 nats. Measured on three prompts: two byte-identical,
+  one diverged at a token with a 0.125-nat gap (`rich` vs `iconic`); re-running
+  the same config twice is byte-identical, so this is fp associativity, not a
+  verification bug. If bitwise-stable greedy output matters, leave the draft off.
+* **`bench_serve.py` cannot measure this.** Its `gen` column counts *stream
+  chunks* per second, which equals tokens/s only at 1 token per chunk; with 7
+  drafts a chunk carries up to 8 tokens and it under-reports ~7x. `bench_decode.py`
+  uses `usage.completion_tokens` instead.
+* num_speculative_tokens=7 was kept as the shipped value (8 and 9 measured within
+  +4% of it single-stream and identical at conc 16).
