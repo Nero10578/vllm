@@ -184,6 +184,67 @@ def install_load_hook():
 #     limited: the optimum sits at 8 query rows per warp (BLOCK_M/num_warps), and the same 8 is
 #     reached either by halving BLOCK_M or doubling num_warps (64/8 measured -27%). Raising TILE_SIZE
 #     does not help at any context length: 32 and 64 both measured slower than 16.
+_PREFILL_FILE_STATE = {"mtime": None, "cfg": None}
+
+
+def _prefill_file_cfg(head_size: int):
+    """Live-retunable variant of [[RADIANCE_ATTN_PREFILL_CFG]]: a JSON file, re-read when
+    its mtime changes, keyed by head size ("192") or "*". Lets one server sweep tiles
+    without a restart, same trick as RADIANCE_MOE_CFG_FILE."""
+    path = os.environ.get("RADIANCE_ATTN_PREFILL_FILE", "")
+    if not path:
+        return None
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return None
+    if mtime != _PREFILL_FILE_STATE["mtime"]:
+        try:
+            import json as _json
+
+            with open(path) as f:
+                _PREFILL_FILE_STATE["cfg"] = _json.load(f)
+            _PREFILL_FILE_STATE["mtime"] = mtime
+            sys.stderr.write(f"[radiance] attn prefill cfg <- {path}: "
+                             f"{_PREFILL_FILE_STATE['cfg']}\n")
+            sys.stderr.flush()
+        except Exception as e:  # noqa: BLE001
+            sys.stderr.write(f"[radiance] attn prefill cfg read failed: {e!r}\n")
+            return None
+    cfg = _PREFILL_FILE_STATE["cfg"] or {}
+    entry = cfg.get(str(head_size)) or cfg.get("*")
+    return dict(entry) if entry else None
+
+
+def _prefill_env_cfg(head_size: int):
+    """RADIANCE_ATTN_PREFILL_CFG override for the large-prefill 2D config, e.g.
+    "192:64,8,16,1" (BLOCK_M,num_warps,TILE_SIZE,waves_per_eu[,num_stages]) or
+    "64,8,16,1" for every head size. Sweeping helper: [[RADIANCE_ATTN_TUNE]] stays
+    the on/off switch, this only replaces the tuned-table lookup."""
+    from_file = _prefill_file_cfg(head_size)
+    if from_file is not None:
+        return from_file
+    spec = os.environ.get("RADIANCE_ATTN_PREFILL_CFG", "").strip()
+    if not spec:
+        return None
+    if ":" in spec:
+        head, spec = spec.split(":", 1)
+        try:
+            if int(head) != int(head_size):
+                return None
+        except ValueError:
+            return None
+    keys = ("BLOCK_M", "num_warps", "TILE_SIZE", "waves_per_eu", "num_stages")
+    cfg = {}
+    for k, v in zip(keys, [x.strip() for x in spec.split(",")]):
+        if v:
+            try:
+                cfg[k] = int(v)
+            except ValueError:
+                return None
+    return cfg or None
+
+
 _PREFILL_2D_BY_HEAD = {
     512: {"TILE_SIZE": 16, "BLOCK_M": 32, "num_warps": 4, "waves_per_eu": 1},
 }
@@ -403,7 +464,7 @@ def _apply_attn_tune_new(op, params, c, logged):
             c["TILE_SIZE"] = 16
             c["waves_per_eu"] = 1
         if large_prefill:
-            tuned = _PREFILL_2D_BY_HEAD.get(head_size)
+            tuned = _prefill_env_cfg(head_size) or _PREFILL_2D_BY_HEAD.get(head_size)
             if tuned is not None:
                 c.update(tuned)
                 c["BLOCK_Q"] = max(
@@ -586,7 +647,7 @@ def install_attn_config_hook():
         elif large_prefill:                      # fp8 large prefill
             c["TILE_SIZE"] = 16; c["waves_per_eu"] = 1
         if large_prefill:
-            tuned = _PREFILL_2D_BY_HEAD.get(head_size)
+            tuned = _prefill_env_cfg(head_size) or _PREFILL_2D_BY_HEAD.get(head_size)
             if tuned is not None:
                 c.update(tuned)
                 # BLOCK_Q is derived from BLOCK_M upstream, so it has to follow it here too.
@@ -737,6 +798,11 @@ def install_all():
         radiance_moe_a16w4.install()             # RADIANCE_MOE_CFG[_FILE]: A16W4 MoE tile override
     except Exception as e:
         sys.stderr.write(f"[radiance] radiance_moe_a16w4 install failed: {e!r}\n")
+    try:
+        import radiance_moe_block_m
+        radiance_moe_block_m.install()           # RADIANCE_MOE_BLOCK_M: decouple the MoE tile from mbt
+    except Exception as e:
+        sys.stderr.write(f"[radiance] radiance_moe_block_m install failed: {e!r}\n")
     try:
         import radiance_vit_attn
         radiance_vit_attn.install()              # gfx12x, needs the R4D library

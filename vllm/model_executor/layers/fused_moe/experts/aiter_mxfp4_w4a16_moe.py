@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -112,6 +114,19 @@ def _aiter_w4a16_silu_via_a8w4(
         unpadded_K=unpadded_K_w2,
     )
     return out
+
+
+def _a8w4_silu_enabled() -> bool:
+    """Opt-in A8W4 (mxfp8 activations) on top of the default A16W4 path.
+
+    This model is trained with fp8 activations, so A8W4 is the "native" precision,
+    but it measured 1.6x SLOWER end to end on gfx1201 (2282 vs 3690 tok/s at 32k):
+    the fp8 Triton MoE is slower than bf16 in the matmul itself (1.076 vs 0.720 ms
+    for gate_up at 1024 rows), because fp8 holds almost no throughput advantage on
+    this part, and it adds two quant passes. Kept behind an env flag for accuracy
+    A/Bs only; see radiance/configs/moe-a8w4/gfx1201.json and PREFILL.md.
+    """
+    return os.environ.get("RADIANCE_MXFP4_A8W4_SILU", "0") == "1"
 
 
 def aiter_triton_kernel_w4a16_moe_forward(
@@ -242,7 +257,9 @@ def aiter_triton_kernel_w4a16_moe_forward(
         swiglu_limit = None
 
     # SILU on gfx1250: use the verified a8w4 kernel (dynamic MXFP8); a16w4 faults.
-    if activation == MoEActivation.SILU and on_gfx1250():
+    # Elsewhere it is opt-in via RADIANCE_MXFP4_A8W4_SILU=1 (fp8 activations are
+    # the precision this model was trained with, but slower on gfx1201).
+    if activation == MoEActivation.SILU and (on_gfx1250() or _a8w4_silu_enabled()):
         if expert_map is not None:
             raise NotImplementedError(
                 "Expert parallelism is not supported for SILU on gfx1250 "

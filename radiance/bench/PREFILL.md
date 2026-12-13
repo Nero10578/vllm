@@ -373,3 +373,93 @@ this is housekeeping, not a headline win.
   profiler config is
   `--profiler-config '{"profiler":"torch","torch_profiler_dir":"...","torch_profiler_use_gzip":false,"torch_profiler_with_stack":false}'`
   (stack tracing off: 20 GB of traces otherwise).
+
+## Round 2: untying the MoE tile from the chunk size
+
+The `mbt=1024` result in the table above was an accident of the coupling described
+in section 1 -- the only value that lands on `block_m=32`. `RADIANCE_MOE_BLOCK_M`
+now caps the routing tile independently, so the chunk size can be pushed for the
+scheduler/attention and the MoE keeps the tile:
+
+| mbt | MoE `block_m` | 8.2k | 32.8k | 100k | KV tokens |
+|---|---|---|---|---|---|
+| 1024 | 32 (heuristic) | 3492 | 3509 | 3206 | 1,642,606 |
+| 2048 | 32 (capped) | 3610 | 3528 | 3261 | 1,611,784 |
+| **4096** | **32 (capped)** | **3791** | **3690** | **3360** | **1,553,485** |
+| 8192 | 32 (capped) | 3801 | 3725 | 3343 | 1,448,686 |
+| 4096 | 128 (uncapped) | -- | -- | -- | 2081 @16k |
+
+i.e. +8.6% / +5.2% / +4.8% over the shipped `mbt=1024` config, for 90k fewer KV
+tokens. Verified bit-identical MoE output capped-vs-uncapped (the tile changes
+only the block layout, never the arithmetic). `mbt=8192` is a wash with 4096 and
+loses 100k KV, so 4096 ships; every expert then owns exactly 128 tokens = four
+`block_m=32` blocks per chunk, and the per-token MoE cost is flat in `mbt`
+(0.888 us/token at 2048, 0.869 at 4096, 0.878 at 8192).
+
+## Round 2: A8W4 (fp8 activations) is *not* a win here -- rejected
+
+MiMo-V2.6 is trained with fp8 activations, so `moe_gemm_a8w4` (mxfp4 weights x
+mxfp8 activations) is the "native" precision and was expected to be faster (half
+the A-operand bytes). It is not, on gfx1201:
+
+| | per 1024 rows, one layer | end-to-end 32.8k prefill |
+|---|---|---|
+| A16W4 (served), best tile | 1.254 ms | 3690 tok/s |
+| A8W4, best tile (`bn=256 bk=64 w4 s2`) | 1.777 ms | 2282 tok/s |
+| A8W4, aiter's gfx1201 fallback | 6.79 ms | -- |
+
+Isolated: g1 `1.076` vs `0.720` ms, g2 `0.665` vs `0.533` ms, plus two
+`dynamic_mxfp8_quant` passes (`0.046` + `0.044` ms) -- so the *matmul itself* is
+slower, not just the extra kernels. A dense `torch._scaled_mm` sanity check says
+why: on this part fp8 is only 1.17x bf16 (155 vs 132 TFLOPS at 4096^3) and 0.35x
+at `N=512`, i.e. RDNA4 has almost no fp8 headroom and Triton's lowering for these
+shapes loses what there is. Accuracy is not a reason either: bf16 activations are
+strictly more precise than mxfp8, and the training scheme (per-128 block fp8) is
+not mxfp8 (per-32 with ue8m0 scales) anyway.
+
+The path stays wired up as `RADIANCE_MXFP4_A8W4_SILU=1` for an accuracy A/B
+(`radiance/configs/moe-a8w4/gfx1201.json` holds the measured tiles) but is off by
+default. One trap found on the way: doing gemm1 with `apply_swiglu=True` and then
+`dynamic_mxfp8_quant` is *not* equivalent to the shipped helper -- the kernel's
+swiglu takes the gate/up pair from interleaved columns (`tl.split(reshape(N/2,2))`,
+`_swiglu` in `activations.py`) and reading it as `[gate | up]` halves yields
+incoherent text. Only the `fused_clamp_act_mul` path (`[::2]`/`[1::2]`
+de-interleave) is correct.
+
+## Round 2: attention at long context (tuned, no gain)
+
+A 268k-token prefill (the most context the KV cache allows in one request),
+rank-0 torch profile, GPU busy 100.2 s of 100.5 s wall:
+
+| component | time | share |
+|---|---|---|
+| TP all-reduce | 56.7 s | 56.6% |
+| attention (9 full-attn layers) | 29.8 s | 29.9% |
+| MXFP4 MoE | 9.6 s | 9.6% |
+| block-FP8 dense GEMMs | 2.6 s | 2.6% |
+| norms + quant | 1.1 s | 1.1% |
+| KV cache write | 0.06 s | 0.1% |
+
+So attention grows from ~3% of a 32k prefill to 30% at 268k, and it is entirely
+the 9 full-attention layers: the 39 sliding-window(128) layers cost 0.17 s in
+total (they do honour the window). The full layers run
+`..._HEAD_SIZE_192_HEAD_SIZE_PADDED_256_..._BLOCK_M_64_BLOCK_Q_8_TILE_SIZE_16`
+at ~56 TFLOPS, i.e. a third of the QK work is padding 192 up to 256.
+
+Tile sweep, live on the running server at 128k (`sweep_attn_prefill.sh`, no
+restarts needed -- the config file is re-read on mtime):
+
+| BLOCK_M | num_warps | TILE_SIZE | waves | 128k prefill |
+|---|---|---|---|---|
+| **64** | **4** | **16** | **1** | **3223 tok/s** (aiter default) |
+| 64 | 4 | 32 | 1 | 3238 |
+| 64 | 4 | 16 | 2 | 3229 |
+| 64 | 8 | 16 | 1 | 2889 |
+| 32 | 4 | 16 | 1 | 2749 |
+| 128 | 4 | 16 | 1 | 2529 |
+
+The default is already at the optimum (the head-512 finding -- 8 query rows per
+warp -- does not transfer: at head 192, 16 rows/warp is faster). Nothing is left
+here short of restructuring the kernel (a 192-native head path) or halving the KV
+bytes with an fp8 cache, so `_PREFILL_2D_BY_HEAD` gained no 192 entry; the sweep
+knobs (`RADIANCE_ATTN_PREFILL_CFG`, `RADIANCE_ATTN_PREFILL_FILE`) are kept.

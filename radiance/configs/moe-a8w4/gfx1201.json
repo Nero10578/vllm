@@ -1,0 +1,63 @@
+{
+ "_comment": "A8W4 = mxfp4 weights x fp8 (mxfp8) activations, the precision MiMo-V2.6 is trained with. This table is what was measured fastest on gfx1201 for the served per-rank shapes (gemm1 N=512 K=4096, gemm2 N=4096 K=256). NOTE: as of this measurement the A8W4 pipeline is ~1.4x SLOWER than the served A16W4 path on gfx1201 (2 GEMMs 1.74 ms vs 1.25 ms at 1024 rows, plus 2 quant kernels), because Triton does not lower fp8 dot to a fast WMMA path at these shapes on RDNA4 -- a dense 4096^3 torch._scaled_mm is only 1.17x faster than bf16 here. It is wired up only as an accuracy A/B; RADIANCE_MXFP4_A8W4_SILU=1 turns it on.",
+ "bm32_n512_k4096": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm32_n4096_k256": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm32_n4096_k2048": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm32_n4096_k4096": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm64_n512_k4096": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm64_n4096_k256": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm128_n512_k4096": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm128_n4096_k256": {
+  "BLOCK_SIZE_N": 256,
+  "BLOCK_SIZE_K": 64,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "bm16_n512_k4096": {
+  "BLOCK_SIZE_N": 128,
+  "BLOCK_SIZE_K": 256,
+  "num_warps": 4,
+  "num_stages": 1
+ },
+ "bm16_n4096_k256": {
+  "BLOCK_SIZE_N": 128,
+  "BLOCK_SIZE_K": 256,
+  "num_warps": 4,
+  "num_stages": 1
+ }
+}
