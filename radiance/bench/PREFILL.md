@@ -229,3 +229,147 @@ Conclusion: no instruction-level gap. The remaining prefill cost is
    of KV per token, so `--kv-cache-memory 17e9` (the production max, image
    requests need the rest) holds ~137k tokens = 1 concurrent 100k request plus
    ~37k. Two concurrent 100k requests are not possible on 32 GB cards with bf16.
+
+---
+
+# MiMo-V2.6-Flash-MOPD prefill on 8x R9700 (gfx1201), TP=8
+
+Second model on this box, and a very different shape: 48 layers, 47 of them MoE
+(256 routed experts, top-8, moe_intermediate 2048 -> 256/rank), hidden 4096,
+9 full-attention + 39 sliding-window (128) layers, head_dim 192 / v_head_dim 128.
+Weights: routed experts are MXFP4 (`store_dtype: mxfp4`, 20.3 GiB/rank), everything
+else block-FP8. Attention stays on `ROCM_AITER_UNIFIED_ATTN`; the MoE runs
+`aiter.ops.triton.moe.moe_op_gemm_a16w4` twice per layer.
+
+## Result
+
+`bench_serve.py --concurrency 1`, unique nonce per request, `max_tokens=1`
+(TTFT = prefill + 1 decode step):
+
+| prompt | before (`mbt=2048`) | after (`mbt=1024`) | gain |
+|---|---|---|---|
+| 8.2k  | 3196 ms (2576 tok/s) | **2357 ms (3492 tok/s)** | TTFT -26% / +36% |
+| 32.8k | 12926 ms (2538 tok/s) | **9348 ms (3509 tok/s)** | TTFT -28% / +38% |
+| 100k  | ~39400 ms (2538 tok/s) | **31202 ms (3206 tok/s)** | TTFT -21% / +26% |
+
+Decode (1k prompt, 32 greedy tokens): 42.1 tok/s / 13.6 ms ITL at conc 1,
+84.7 tok/s aggregate at conc 8. Concurrency is throughput-neutral and additive,
+as before: 4x32.8k = 3537 tok/s aggregate (was 2578), 2x100k = 3122 tok/s
+aggregate. KV at `--kv-cache-memory 9663676415` is 1.64M tokens (~6.1 KB/token
+per rank), so 16 concurrent 100k requests fit; a 17th queues.
+
+## Where the time goes (rocprof-free: torch profiler, rank 0, 16k prompt)
+
+| component | mbt=2048 | mbt=1024 |
+|---|---|---|
+| TP all-reduce (RCCL) | 0.212 ms/token (53%) | **0.209 ms/token (70%)** |
+| MXFP4 MoE (2 GEMMs/layer) | 0.159 ms/token (40%) | **0.061 ms/token (20%)** |
+| fp8 block GEMM + MoE combine + norms | 0.02 | 0.02 |
+| attention (both kinds) | ~0.01 | ~0.01 |
+| total | 0.40 ms/token | 0.30 ms/token |
+
+So the whole win came from the MoE, and what is left is the all-reduce.
+
+## 1. Chunk size is the MoE tile selector (the big one)
+
+`--max-num-batched-tokens` does not just chunk; on this model it picks the MoE
+tile. `aiter`'s routing derives `block_m` from tokens/expert = `mbt * topk / E`
+(= mbt/32), and `block_m` is the dispatch key for the A16W4 config:
+
+| mbt | tokens/expert | aiter block_m | prefill (16k) |
+|---|---|---|---|
+| 512  | 16 | 16 | 3137 tok/s |
+| **1024** | **32** | **32** | **3492-3609 tok/s** |
+| 1536 | 48 | 64 | 2669 |
+| 2048 | 64 | 64 | 2667 |
+| 4096 | 128 | 128 | 2081 |
+
+`block_m=32` is ~1.35x faster per token than `block_m=64` here, which more than
+pays for the extra steps. Rule of thumb: keep mbt so that mbt/32 lands exactly on
+a power of two -- 1024.
+
+## 2. The all-reduce is at the fabric ceiling, not at an RCCL setting
+
+~104 RCCL calls per 1024-token chunk, 2.0 ms each for an 8.4 MB message
+=> 7.1 GB/s on-wire, i.e. the same rate at every message size and every mbt.
+
+Measured with `radiance/bench/bench_ar8.py` ([2048,4096] bf16, TP=8):
+
+| knob | wire GB/s |
+|---|---|
+| default (`NCCL_MIN_NCHANNELS=112`) | 7.0 |
+| `NCCL_MIN_NCHANNELS` 1/8/16, `GPU_MAX_HW_QUEUES=4` | 6.3-7.8 |
+| `NCCL_ALGO` Ring / Tree / PAT | 6.9 / 5.4 / 6.8 |
+| `NCCL_PROTO` Simple / LL128 / LL | 6.9 / 6.8 / 0.5 |
+| `NCCL_P2P_LEVEL=SYS`, `NCCL_CROSS_NIC=1` | 6.9 |
+| all_to_all_single (same bytes, ideal link usage) | 7.9 |
+| all_gather | 8.1 |
+
+Aggregate P2P fabric tops out at ~55-65 GB/s for 8 GPUs whatever the pattern
+(a raw 2-rank copy is 16 GB/s per rank), so a different collective cannot reach
+much further: a 2-level (2x4 socket-aware reduce-scatter / all-reduce /
+all-gather, `bench_ar_hier.py`) gets 1.1-1.2x, and the ring already moves the
+minimum 1.75x/rank. All-reduce traffic per 100k prefill is 1.1 TB, i.e. ~18 s of
+the 31 s at a 60 GB/s fabric. Getting past it needs either comm/compute overlap
+or an fp8 all-reduce kernel -- neither exists in this stack today.
+
+## 3. Block-FP8 GEMM tables for this model's shapes
+
+MiMo needs per-rank (TP=8) block-FP8 GEMMs for the fused qkv, o_proj and layer
+0's dense MLP. Three of those shapes now carry R9700 tables (in
+`radiance/configs/fp8/` and in the in-tree copy the loader reads), generated with
+`radiance/bench/tune_fp8_gemm.py` and carrying prefill keys up to M=4096:
+
+* `N=1856,K=4096` -- fused qkv of the 39 sliding-window layers
+  (q 64*192/8 = 1536, k 8*192/8 = 192, v 8*128/8 = 128)
+* `N=4096,K=4096` -- layer 0 `gate_up_proj`
+* `N=4096,K=2048` -- layer 0 `down_proj`
+
+Still on the in-code default tile, and worth a tune if the last ~1% matters:
+`N=1696,K=4096` (fused qkv of the 9 full-attention layers: 1536 + 96 + 64) and
+`N=4096,K=1024` (o_proj). The block-FP8 GEMMs total ~2% of a prefill step, so
+this is housekeeping, not a headline win.
+
+## 4. Things that did not work here
+
+* **`--enable-dbo`** (2 ubatches, `dbo_schedule=all-reduce-overlap`): 11%
+  *slower* at mbt=8192. Needs `VLLM_DBO_COMM_SMS < 64` to even start (the CU
+  partitioning it relies on is only wired for DeepEP/DeepGEMM on CUDA), so the
+  RCCL kernel just time-slices with compute instead of overlapping.
+* **`--enable-expert-parallel`** (8 ranks x 32 experts, dp=1): accepted, MoE
+  shapes go from N=512/K=4096 to N=4096/K=4096, and the MoE time per token does
+  not move (0.155 vs 0.159 ms) while the extra combine costs 8% overall.
+  Confirms the MoE was not tile-starved.
+* **Large chunks** (mbt>=1536): the MoE goes to `block_m=64/128` and loses 25-40%.
+* **`TRITON_ATTN_DIFFKV` for the 9 full-attention layers**
+  (`--attention-config '{"backend": "ROCM_AITER_UNIFIED_ATTN",
+  "backend_per_kind": {"full_attention": "TRITON_ATTN_DIFFKV"}}'`): 1.5x slower
+  at 100k (47.4 s vs 31.2 s). AITER unified stays for both kinds.
+* **A16W4 tile knobs** at `block_m=32`: block_n 64/128/256/512, block_k 128/256,
+  warps 4/8, stages 1/2, group_m 1/4/8/16, waves_per_eu 1-8 -- all within +-2%
+  of aiter's heuristic. `waves_per_eu=4` is worth +10% prefill / +6% decode at
+  `block_m=64` only, which is why `radiance/configs/moe-a16w4/gfx1201.json`
+  keys it per `bm*` and leaves bm32 alone. Any (block_n, block_k, num_stages)
+  combination that needs more than 64 KB of LDS kills the engine at launch
+  (`OutOfResources`), so keep num_stages=1 with block_k=256.
+
+## Tooling added for this model
+
+* `radiance_moe_a16w4.py` (+ `radiance_kernels.install_all`) -- hooks
+  `get_kernel_config_triton`; `RADIANCE_MOE_CFG_FILE` re-reads its JSON on mtime
+  change so a live server can be re-tiled without a restart,
+  `RADIANCE_MOE_CFG="bn,bk,warps,stages"` is the one-liner form, and
+  `RADIANCE_MOE_DEBUG=1` logs the served (block_m, N, K, rows) and final tile.
+  `mimo.sh` points it at `radiance/configs/moe-a16w4/gfx1201.json`.
+* `bench_serve.py` -- TTFT/prefill/ITL/aggregate per (prompt length, concurrency),
+  nonce-prefixed prompts, `--max-tokens` for decode.
+* `bench_ar8.py`, `bench_ar_hier.py` -- RCCL all-reduce at TP8 and the 2-level
+  (per-PCIe-root) variant, with a correctness check.
+* `tune_moe_a16w4.py`, `sweep_moe_cfg.sh` -- standalone and live tile sweeps.
+* `analyze_trace.py` -- summarizes a torch-profiler trace file: GPU time by
+  category, top kernels with call counts, top CPU ops. Run the server with the
+  profiler enabled (`--profiler-config` below), hit `/start_profile`, run one
+  request, `/stop_profile`, then analyze `dp0_pp0_tp0_*` for rank 0. The
+  profiler config is
+  `--profiler-config '{"profiler":"torch","torch_profiler_dir":"...","torch_profiler_use_gzip":false,"torch_profiler_with_stack":false}'`
+  (stack tracing off: 20 GB of traces otherwise).
