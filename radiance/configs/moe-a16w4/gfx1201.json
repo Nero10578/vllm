@@ -1,0 +1,9 @@
+{
+ "_comment": "AITER A16W4 (mxfp4 weights x bf16 activations) fused-MoE tiles for gfx1201/R9700. aiter ships no moe/A16W4 table for this arch, so every shape ran its heuristic fallback. MiMo-V2.6 (TP8, E=256, topk=8) at --max-num-batched-tokens 1024 routes ~32 tokens/expert and aiter picks block_m=32, where its own heuristic tile is already the best of everything measured (block_n 64/128/256/512, block_k 128/256, num_warps 4/8, num_stages 1/2, group_m 1/4/8/16, waves_per_eu 1-8; all within +-2%). The block_m=64 path (mbt>=1536) has no pipelining in its default (num_stages=1) and gains +10% prefill / +6% decode from waves_per_eu=4. Do not raise num_stages or block_k together with block_n: >64KB of LDS aborts the engine at launch (OutOfResources).",
+ "bm64_n512_k4096": {"waves_per_eu": 4},
+ "bm64_n4096_k256": {"waves_per_eu": 4},
+ "bm64_n4096_k4096": {"waves_per_eu": 4},
+ "bm64_n4096_k2048": {"waves_per_eu": 4},
+ "bm128_n512_k4096": {"waves_per_eu": 4},
+ "bm128_n4096_k256": {"waves_per_eu": 4}
+}

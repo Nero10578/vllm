@@ -733,6 +733,11 @@ def install_all():
     except Exception as e:
         sys.stderr.write(f"[radiance] radiance_drafthead install failed: {e!r}\n")
     try:
+        import radiance_moe_a16w4
+        radiance_moe_a16w4.install()             # RADIANCE_MOE_CFG[_FILE]: A16W4 MoE tile override
+    except Exception as e:
+        sys.stderr.write(f"[radiance] radiance_moe_a16w4 install failed: {e!r}\n")
+    try:
         import radiance_vit_attn
         radiance_vit_attn.install()              # gfx12x, needs the R4D library
     except Exception as e:
