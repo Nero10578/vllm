@@ -319,9 +319,19 @@ class MiMoV2Attention(nn.Module):
 
         # V has a different head dim than K. Honor an explicit backend that
         # declares it can serve that geometry; anything else keeps the auto-pick
-        # below, with a warning.
+        # below, with a warning. A per-KV-group override wins over the global
+        # backend, mirroring what the selector does for layers that do not pick
+        # their backend here.
         if self.v_head_dim != self.head_dim:
-            requested = get_current_vllm_config().attention_config.backend
+            attention_config = get_current_vllm_config().attention_config
+            requested = attention_config.backend
+            if attention_config.backend_per_kind:
+                kind = (
+                    "sliding_window"
+                    if sliding_window is not None
+                    else "full_attention"
+                )
+                requested = attention_config.backend_per_kind.get(kind, requested)
             if requested is not None and requested.get_class().supports_head_size_v(
                 self.head_dim, self.v_head_dim
             ):
