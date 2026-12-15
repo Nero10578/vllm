@@ -455,6 +455,15 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.max_seq_len,
                 self.topk_backend,
             )
+        # Softmax is order-independent; sorting compressed blocks descending
+        # puts valid entries first and makes the expanded token list monotonic,
+        # improving KV-cache locality in the sparse attention kernel. Only do
+        # it when a prefill chunk is present and large enough to amortize the
+        # sort.
+        if num_decode_tokens < num_tokens and num_tokens >= 64:
+            block_indices = torch.sort(
+                block_indices, dim=1, descending=True
+            ).values
         expand_qsa_block_indices(
             block_indices,
             compressed_metadata.logical_positions[:num_tokens],

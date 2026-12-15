@@ -271,6 +271,7 @@ def hc_up_gate_mix_supported(w_up: torch.Tensor, hc_count: int) -> bool:
     return (
         (
             current_platform.is_device_capability(90)
+            or current_platform.is_device_capability(86)
             or (
                 current_platform.is_device_capability_family(100)
                 and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
@@ -289,7 +290,7 @@ def hc_up_gate_mix(
 
     SM90 rounds the gate to BF16 before sigmoid. SM100 keeps it in FP32.
     """
-    if current_platform.is_device_capability(90):
+    if current_platform.is_device_capability(90) or current_platform.is_device_capability(86):
         assert lowrank.shape == (xn.shape[0], 320)
         assert xn.ndim == 2 and xn.shape[1] == 10240
         assert w_up.shape == (10240, 320)

@@ -3,6 +3,7 @@
 """Qwen4Exp decode GEMM selection on Hopper and Blackwell.
 
 Dispatch follows Kimi-K3 and uses the local `(N, K)` shape and token count.
+Tables cover Hopper, Blackwell, GB10 (SM121), and RTX 3090 (SM86).
 Plans contain measured CUDA graph capture sizes; other token counts use the
 standard linear implementation.
 """
@@ -353,6 +354,61 @@ QWEN4_EXP_SM121_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
 }
 
 
+# RTX 3090 (SM86) plans tuned for Qwen3.8-Flash-Next at TP=8. Only points
+# that beat cuBLAS by >5% under CUDA graph replay are retained.
+QWEN4_EXP_SM86_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    # HC merged down+inject projection (padded N=336), replica.
+    (336, 10240): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=10240),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=2, vector_width=8, static_k=10240),
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=2, vector_width=4, static_k=10240),
+    },
+    # HC up projection, replica.
+    (10240, 320): {
+        1: SkinnyGemmConfig(1, 32, 2, k_unroll=1, vector_width=2, static_k=320),
+        2: SkinnyGemmConfig(2, 32, 2, k_unroll=1, vector_width=2, static_k=320),
+    },
+    # LM head, TP=8 local shard.
+    (31040, 2560): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=1, vector_width=2, static_k=2560),
+        2: SkinnyGemmConfig(2, 32, 2, k_unroll=2, vector_width=8, static_k=2560),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=4, vector_width=4, static_k=2560),
+        8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, vector_width=8, static_k=2560),
+    },
+    # PLE fused key/value projection (replicated).
+    (12800, 2560): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=4, static_k=2560),
+    },
+    # MoE router, TP=8 local (replicated checkpoint weight).
+    (512, 2560): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=2, static_k=2560),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=2, static_k=2560),
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=2, vector_width=4, static_k=2560),
+    },
+    # QSA indexer index_qk_proj (640, 2560), replica.
+    (640, 2560): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=2, static_k=2560),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=1, vector_width=4, static_k=2560),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=1, vector_width=4, static_k=2560),
+    },
+    # GDN fused B/A projection (local N=12).
+    (12, 2560): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=2, static_k=2560),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, vector_width=2, static_k=2560),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=1, vector_width=4, static_k=2560),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+    },
+    # Shared-expert gate (N=1).
+    (1, 2560): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=2, static_k=2560),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+    },
+}
+
+
 QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], dict[int, SkinnyGemmConfig]]
 ] = {
@@ -360,6 +416,7 @@ QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
     (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
     (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
     (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
+    (8, 6): QWEN4_EXP_SM86_GEMM_PLANS,
 }
 
 

@@ -24,7 +24,9 @@ from vllm.platforms import current_platform
 logger = logging.getLogger(__name__)
 
 # The fused kernel stops winning past M ~ 64 on Qwen3.8-Next-Flash.
+# On SM86 the FMA backend wins through M=8 and loses at M=16.
 MAX_FUSED_M = 48
+SM86_MAX_FUSED_M = 8
 
 # Split-K configs tuned on SM100f for Qwen3.8-Flash-Next (K=10240, N=324).
 _SM100F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
@@ -52,7 +54,11 @@ class HcDownSiluGemm:
         self._warmup_registered = False
 
     def dispatch(self, m: int) -> CompileKey:
-        if m <= 4 or self.k < 2048:
+        if (
+            m <= 4
+            or self.k < 2048
+            or not current_platform.has_device_capability(90)
+        ):
             return ("fma", m, self.k, 128)
         return ("mma", *_SM100F_TUNED_SPLITK[m])
 
@@ -89,6 +95,7 @@ class HcDownSiluGemm:
                 k=K,
                 threadblock_size=threadblock_size,
                 prefetch_pdl_weights=self._prefetch_pdl_weights,
+                use_pdl=current_platform.has_device_capability(90),
                 rank=self.rank,
                 hc=self.hc,
             )
@@ -209,9 +216,13 @@ def request_hc_down_silu_warmup(
         k: Input feature size.
 
     """
-    if not current_platform.has_device_capability(90) or k % 8 != 0:
+    capability = current_platform.get_device_capability()
+    if capability != (8, 6) and not current_platform.has_device_capability(90):
         return
-    m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}
+    if k % 8 != 0:
+        return
+    max_m = SM86_MAX_FUSED_M if capability == (8, 6) else MAX_FUSED_M
+    m_set = {int(m) for m in m_values if 1 <= m <= max_m}
     # M=1 dispatches to the weight-prefetching PDL variant.
     _get_kernel(rank, hc, k, True).request_warmup(m_set & {1})
     _get_kernel(rank, hc, k).request_warmup(m_set - {1})
@@ -219,6 +230,7 @@ def request_hc_down_silu_warmup(
 
 __all__ = [
     "MAX_FUSED_M",
+    "SM86_MAX_FUSED_M",
     "hc_down_silu",
     "request_hc_down_silu_warmup",
 ]

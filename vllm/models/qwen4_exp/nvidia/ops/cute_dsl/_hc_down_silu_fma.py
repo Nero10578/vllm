@@ -39,9 +39,11 @@ class HcDownSiluFma:
         main_vec_width: int = 8,
         tail_vec_width: int = 4,
         prefetch_pdl_weights: bool = False,
+        use_pdl: bool = True,
         rank: int = 320,
         hc: int = 4,
     ):
+        self.use_pdl = use_pdl
         self.threadblock_size = threadblock_size
         self.main_vec_width = main_vec_width
         self.tail_vec_width = tail_vec_width
@@ -196,7 +198,7 @@ class HcDownSiluFma:
             block=[self.threadblock_size, 1, 1],
             smem=M * 4 * self.num_warps,
             stream=stream,
-            use_pdl=True,
+            use_pdl=self.use_pdl,
             min_blocks_per_mp=1,
         )
 
@@ -251,7 +253,8 @@ class HcDownSiluFma:
                 for tile in cutlass.range_constexpr(prefetch_tiles):
                     cute.autovec_copy(tB[None, tile], prefetched_b[tile, None])
 
-        cute.arch.griddepcontrol_wait()
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         # 128-bit vectorized main loop
         if const_expr(k_main_elems > 0):
@@ -307,7 +310,7 @@ class HcDownSiluFma:
         smem_red_layout = cute.make_layout((M, num_warps), stride=(num_warps, 1))
         smem = cutlass.utils.SmemAllocator()
         sm = smem.allocate_tensor(cutlass.Float32, smem_red_layout, byte_alignment=16)
-        with cute.arch.elect_one():
+        if tidx % cute.arch.WARP_SIZE == 0:
             for m in cutlass.range_constexpr(M):
                 sm[m, wid] = acc[m]
 
@@ -331,4 +334,5 @@ class HcDownSiluFma:
                     gC[m, n_idx] = (z * _sigmoid_f32(z)).to(cutlass.BFloat16)
                 else:
                     gC[m, n_idx] = x_bf16
-        cute.arch.griddepcontrol_launch_dependents()
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()

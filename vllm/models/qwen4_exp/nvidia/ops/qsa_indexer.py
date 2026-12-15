@@ -289,22 +289,47 @@ def _decode_tiles_per_program(num_requests: int, columns: int) -> int:
     return 8
 
 
+def _decode_kernel_config(
+    num_requests: int, columns: int, is_fp8: bool
+) -> tuple[int, int, int, int]:
+    """Return (block_n, num_warps, stages, tiles_per_program).
+
+    SM86 BF16 uses measured configs for Qwen3.8-Flash-Next TP8: larger
+    decode batches benefit from wider tiles, more warps, and more tiles per
+    program. Other devices keep the GB300-tuned defaults.
+    """
+    if current_platform.is_device_capability(86) and not is_fp8:
+        if num_requests <= 2:
+            return 64, 2, 1, 1
+        if num_requests <= 4:
+            return 64, 2, 2, 2
+        if num_requests <= 8:
+            return 128, 4, 2, 2
+        return 128, 4, 3, 4
+    return (
+        _DECODE_BLOCK_N,
+        1 if is_fp8 else 2,
+        2,
+        _decode_tiles_per_program(num_requests, columns),
+    )
+
+
 def _qsa_decode_warmup_profiles(
     max_dql: int,
     max_num_reqs: int,
     max_num_batched_tokens: int,
     columns: int,
+    is_fp8: bool = False,
 ) -> tuple[tuple[int, int], ...]:
     profiles: list[tuple[int, int]] = []
     for dql in range(1, max_dql + 1):
         max_reqs = min(max_num_reqs, max_num_batched_tokens // dql)
-        requests_by_grouping: dict[int, int] = {}
+        seen_configs: set[tuple[int, int, int, int]] = set()
         for num_requests in range(1, max_reqs + 1):
-            tiles_per_program = _decode_tiles_per_program(num_requests, columns)
-            requests_by_grouping.setdefault(tiles_per_program, num_requests)
-        profiles.extend(
-            (dql, num_requests) for num_requests in requests_by_grouping.values()
-        )
+            config = _decode_kernel_config(num_requests, columns, is_fp8)
+            if config not in seen_configs:
+                seen_configs.add(config)
+                profiles.append((dql, num_requests))
     return tuple(profiles)
 
 
@@ -322,11 +347,13 @@ def warmup_qsa_mqa_paged_decode(
     page_size = k_cache.shape[1]
     page_table_width = page_table.shape[1]
     columns = page_table_width * page_size
+    is_fp8 = k_cache.dtype != torch.bfloat16
     profiles = _qsa_decode_warmup_profiles(
         max_decode_query_len,
         max_num_reqs,
         max_num_batched_tokens,
         columns,
+        is_fp8,
     )
     if not profiles:
         return ()
@@ -348,7 +375,9 @@ def warmup_qsa_mqa_paged_decode(
             torch.float32,
             shape=(num_rows, columns),
         )
-        tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+        block_n, num_warps, stages, tiles_per_program = _decode_kernel_config(
+            num_requests, columns, is_fp8
+        )
         _qsa_mqa_paged_uniform_kernel.warmup(
             q_ptr,
             k_cache_ptr,
@@ -366,14 +395,13 @@ def warmup_qsa_mqa_paged_decode(
             NUM_HEADS=num_heads,
             HEAD_DIM=head_dim,
             DECODE_QUERY_LEN=decode_query_len,
-            BLOCK_N=_DECODE_BLOCK_N,
+            BLOCK_N=block_n,
             TILES_PER_PROG=tiles_per_program,
-            STAGES=2,
-            # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            STAGES=stages,
+            num_warps=num_warps,
             grid=(
                 num_requests,
-                triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+                triton.cdiv(columns, block_n * tiles_per_program),
             ),
         )
     return profiles
@@ -403,13 +431,19 @@ def _prefill_logits(
         num_queries, logits_width
     )
 
-    # tuned on GB300
-    if k_cache.dtype == torch.float8_e4m3fn:
+    # tuned on GB300; SM86 BF16 uses the measured (64,64,32,3,8) config.
+    if current_platform.is_device_capability(86) and (
+        k_cache.dtype == torch.bfloat16
+    ):
+        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 64, 64, 32, 3, 8
+    elif k_cache.dtype == torch.float8_e4m3fn:
         TILE_R, STAGES, num_warps = 32, 2, 8
+        BLOCK_N = 64
+        K_TILES = 16
     else:
         TILE_R, STAGES, num_warps = 64, 2, 4
-    BLOCK_N = 64
-    K_TILES = 16
+        BLOCK_N = 64
+        K_TILES = 16
     grid = (
         page_table.shape[0],
         triton.cdiv(min(num_queries, max_query_len), TILE_R),
@@ -662,11 +696,14 @@ def qsa_select_paged_decode(
     assert visible_blocks.shape == (q.shape[0],)
 
     columns = page_table.shape[1] * k_cache.shape[1]
+    is_fp8 = k_cache.dtype != torch.bfloat16
+    block_n, num_warps, stages, tiles_per_program = _decode_kernel_config(
+        num_requests, columns, is_fp8
+    )
     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
-    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
     grid = (
         num_requests,
-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+        triton.cdiv(columns, block_n * tiles_per_program),
     )
     _qsa_mqa_paged_uniform_kernel[grid](
         q,
@@ -683,11 +720,10 @@ def qsa_select_paged_decode(
         NUM_HEADS=q.shape[1],
         HEAD_DIM=q.shape[2],
         DECODE_QUERY_LEN=decode_query_len,
-        BLOCK_N=_DECODE_BLOCK_N,
+        BLOCK_N=block_n,
         TILES_PER_PROG=tiles_per_program,
-        STAGES=2,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        STAGES=stages,
+        num_warps=num_warps,
     )
     _topk(
         logits,
@@ -699,6 +735,33 @@ def qsa_select_paged_decode(
         topk_backend,
         prefill=False,
     )
+
+
+# Persistent per-device scratch reused by eager prefill indexer calls. One
+# buffer is enough because QSA layers execute sequentially on one stream; a
+# graph capture uses temporary buffers so captured graphs never alias a buffer
+# that a later eager call may grow.
+_PREFILL_SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_prefill_scratch(
+    device: torch.device, needed_floats: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    entry = _PREFILL_SCRATCH.get(device)
+    if entry is None or entry[0].numel() < needed_floats:
+        logits_workspace = torch.empty(
+            needed_floats, dtype=torch.float32, device=device
+        )
+        topk_workspace = (
+            entry[1]
+            if entry is not None
+            else torch.empty(
+                (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=device
+            )
+        )
+        entry = (logits_workspace, topk_workspace)
+        _PREFILL_SCRATCH[device] = entry
+    return entry
 
 
 def qsa_select_paged_prefill(
@@ -740,17 +803,26 @@ def qsa_select_paged_prefill(
         max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]
     )
 
-    # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
-    # always allocate the worst case to avoid memory fragmentation.
+    # Chunk the inputs to keep temp logits below
+    # VLLM_SPARSE_INDEXER_MAX_LOGITS_MB. Allocate only the rows a chunk can
+    # actually use instead of always reserving the 512 MiB worst case, and
+    # reuse a persistent eager-mode buffer across calls/layers.
     max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
+    needed_rows = min(rows, rows_per_chunk)
+    needed_floats = max(1, needed_rows) * logits_width
 
-    budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
-    logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
-
-    topk_workspace = torch.empty(
-        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
-    )
+    if torch.cuda.is_current_stream_capturing():
+        logits_workspace = torch.empty(
+            needed_floats, dtype=torch.float32, device=q.device
+        )
+        topk_workspace = torch.empty(
+            (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+        )
+    else:
+        logits_workspace, topk_workspace = _get_prefill_scratch(
+            q.device, needed_floats
+        )
 
     for query_start in range(0, rows, rows_per_chunk):
         query_end = min(query_start + rows_per_chunk, rows)

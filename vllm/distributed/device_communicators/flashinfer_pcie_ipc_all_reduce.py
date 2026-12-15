@@ -17,6 +17,7 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+import vllm.envs as envs
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -99,8 +100,15 @@ class FlashInferPcieIpcAllReduce:
         dtype: torch.dtype,
         capture_sizes: Sequence[int],
         tune_cache: Path,
+        max_tokens: int | None = None,
     ) -> None:
-        """Allocate, tune, and prepare the exact graph-capture shapes."""
+        """Allocate, tune, and prepare graph-capture and eager token shapes.
+
+        ``max_tokens`` extends the workspace beyond the CUDA-graph capture
+        buckets so eager prefill all-reduces (up to
+        ``max_num_batched_tokens``) stay on PCIe IPC instead of falling back
+        to NCCL.
+        """
         if self.disabled or self.workspace is not None:
             return
         if dtype not in _SUPPORTED_DTYPES:
@@ -112,8 +120,10 @@ class FlashInferPcieIpcAllReduce:
             self.disabled = True
             return
 
-        batches = tuple(sorted({int(size) for size in capture_sizes if size > 0}))
-        if not batches:
+        capture_batches = tuple(
+            sorted({int(size) for size in capture_sizes if size > 0})
+        )
+        if not capture_batches:
             logger.warning_once(
                 "FlashInfer PCIe IPC all-reduce has no CUDA Graph capture sizes "
                 "to prepare; falling back to another all-reduce backend."
@@ -123,7 +133,19 @@ class FlashInferPcieIpcAllReduce:
 
         self.hidden_dim = int(hidden_dim)
         self.dtype = dtype
-        max_numel = batches[-1] * self.hidden_dim
+        max_batch = max(capture_batches[-1], int(max_tokens or 0))
+        # Cover the eager prefill range with a power-of-two bucket ladder so
+        # tuned configurations are reused for arbitrary chunk sizes.
+        buckets = set(capture_batches)
+        bucket = max(capture_batches[-1], 1)
+        while bucket < max_batch:
+            bucket = min(bucket * 2, max_batch)
+            buckets.add(bucket)
+        buckets.add(max_batch)
+        batches = tuple(sorted(buckets))
+        max_numel = max_batch * self.hidden_dim
+        if max_numel % 8 != 0:
+            max_numel += 8 - (max_numel % 8)
         workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
             group=self.group,
             max_numel=max_numel,
@@ -143,16 +165,19 @@ class FlashInferPcieIpcAllReduce:
             dtype=dtype,
             tune_group=self.tune_group,
         )
-        workspace.prepare([(batch, self.hidden_dim) for batch in batches], dtype=dtype)
+        workspace.prepare(
+            [(batch, self.hidden_dim) for batch in batches], dtype=dtype
+        )
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         logger.info_once(
             "Initialized FlashInfer PCIe IPC all-reduce for TP%d, hidden_dim=%d, "
-            "dtype=%s, max_tokens=%d.",
+            "dtype=%s, capture_max_tokens=%d, max_tokens=%d.",
             self.world_size,
             self.hidden_dim,
             dtype,
-            batches[-1],
+            capture_batches[-1],
+            max_batch,
         )
 
     def should_use(self, inp: torch.Tensor) -> bool:
@@ -236,4 +261,5 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
         dtype=worker.model_config.dtype,
         capture_sizes=capture_sizes,
         tune_cache=tune_cache,
+        max_tokens=worker.scheduler_config.max_num_batched_tokens,
     )

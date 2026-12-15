@@ -129,6 +129,7 @@ def benchmark_config(
     topk: int,
     dtype: torch.dtype,
     use_fp8_w8a8: bool,
+    use_int8_w8a8: bool,
     use_int8_w8a16: bool,
     use_int4_w4a16: bool = False,
     num_iters: int = 100,
@@ -162,7 +163,7 @@ def benchmark_config(
             ),
             dtype=torch.uint8,
         )
-    elif use_int8_w8a16:
+    elif use_int8_w8a16 or use_int8_w8a8:
         w1 = torch.randint(
             -127,
             127,
@@ -209,6 +210,11 @@ def benchmark_config(
             (num_experts, hidden_size, intermediate_size // group_size),
             dtype=dtype,
         )
+    elif use_int8_w8a8:
+        w1_scale = torch.rand(
+            (num_experts, shard_intermediate_size, 1), dtype=torch.float32
+        )
+        w2_scale = torch.rand((num_experts, hidden_size, 1), dtype=torch.float32)
     elif use_int8_w8a16:
         w1_scale = torch.randn(
             (num_experts, 2 * shard_intermediate_size), dtype=torch.float32
@@ -263,7 +269,7 @@ def benchmark_config(
 
         if use_fp8_w8a8:
             quant_dtype = torch.float8_e4m3fn
-        elif use_int8_w8a16:
+        elif use_int8_w8a8 or use_int8_w8a16:
             quant_dtype = torch.int8
         else:
             quant_dtype = None
@@ -274,8 +280,8 @@ def benchmark_config(
             w2_scale=w2_scale,
             a1_scale=a1_scale,
             a2_scale=a2_scale,
-            per_act_token_quant=per_act_token_quant,
-            per_out_ch_quant=per_act_token_quant,
+            per_act_token_quant=per_act_token_quant or use_int8_w8a8,
+            per_out_ch_quant=per_act_token_quant or use_int8_w8a8,
             block_shape=block_quant_shape,
             weight_dtype="int4" if use_int4_w4a16 else None,
         )
@@ -623,6 +629,7 @@ class BenchmarkWorker:
         topk: int,
         dtype: torch.dtype,
         use_fp8_w8a8: bool,
+        use_int8_w8a8: bool,
         use_int8_w8a16: bool,
         use_int4_w4a16: bool = False,
         block_quant_shape: list[int] = None,
@@ -635,6 +642,7 @@ class BenchmarkWorker:
         dtype_str = _get_config_dtype_str(
             dtype,
             use_int8_w8a16=use_int8_w8a16,
+            use_int8_w8a8=use_int8_w8a8,
             use_fp8_w8a8=use_fp8_w8a8,
             use_int4_w4a16=use_int4_w4a16,
         )
@@ -666,6 +674,7 @@ class BenchmarkWorker:
             topk,
             dtype,
             use_fp8_w8a8,
+            use_int8_w8a8,
             use_int8_w8a16,
             use_int4_w4a16=use_int4_w4a16,
             num_iters=100,
@@ -684,6 +693,7 @@ class BenchmarkWorker:
         topk: int,
         dtype: torch.dtype,
         use_fp8_w8a8: bool,
+        use_int8_w8a8: bool,
         use_int8_w8a16: bool,
         use_int4_w4a16: bool,
         search_space: list[dict[str, int]],
@@ -697,7 +707,9 @@ class BenchmarkWorker:
         best_config = None
         best_time = float("inf")
         if current_platform.is_rocm():
-            is_fp16 = not (use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+            is_fp16 = not (
+                use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16
+            )
             search_space = prune_rocm_search_space(
                 num_tokens,
                 shard_intermediate_size,
@@ -732,6 +744,7 @@ class BenchmarkWorker:
                         topk,
                         dtype,
                         use_fp8_w8a8,
+                        use_int8_w8a8,
                         use_int8_w8a16,
                         use_int4_w4a16,
                         num_iters=20,
@@ -798,6 +811,7 @@ def save_configs(
     topk: int,
     dtype: torch.dtype,
     use_fp8_w8a8: bool,
+    use_int8_w8a8: bool,
     use_int8_w8a16: bool,
     use_int4_w4a16: bool,
     block_quant_shape: list[int],
@@ -806,6 +820,7 @@ def save_configs(
     dtype_str = _get_config_dtype_str(
         dtype,
         use_int8_w8a16=use_int8_w8a16,
+        use_int8_w8a8=use_int8_w8a8,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int4_w4a16=use_int4_w4a16,
     )
@@ -1052,6 +1067,7 @@ def main(args: argparse.Namespace):
         shard_intermediate_size = 2 * intermediate_size // args.tp_size
     dtype = resolve_dtype(config)
     use_fp8_w8a8 = args.dtype == "fp8_w8a8"
+    use_int8_w8a8 = args.dtype == "int8_w8a8"
     use_int8_w8a16 = args.dtype == "int8_w8a16"
     use_int4_w4a16 = args.dtype == "int4_w4a16"
     block_quant_shape = get_weight_block_size_safety(config)
@@ -1137,7 +1153,9 @@ def main(args: argparse.Namespace):
     if args.tune:
         # int4_w4a16 weights are uint8-packed, not fp16; treat like fp8 for
         # search space generation (no matrix_instr_nonkdim/kpack exploration).
-        is_fp16 = not (use_fp8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+        is_fp16 = not (
+            use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16
+        )
         # For int4_w4a16, the group_size constraint on BLOCK_SIZE_K does not
         # apply: the gptq_awq kernel handles arbitrary BLOCK_SIZE_K regardless
         # of group_size. Skip block_quant_shape filtering to keep the full
@@ -1167,6 +1185,7 @@ def main(args: argparse.Namespace):
                     topk,
                     dtype,
                     use_fp8_w8a8,
+                    use_int8_w8a8,
                     use_int8_w8a16,
                     use_int4_w4a16,
                     search_space,
@@ -1188,6 +1207,7 @@ def main(args: argparse.Namespace):
             topk,
             dtype,
             use_fp8_w8a8,
+            use_int8_w8a8,
             use_int8_w8a16,
             use_int4_w4a16,
             block_quant_shape,
@@ -1207,6 +1227,7 @@ def main(args: argparse.Namespace):
                     topk,
                     dtype,
                     use_fp8_w8a8,
+                    use_int8_w8a8,
                     use_int8_w8a16,
                     use_int4_w4a16,
                     block_quant_shape,
@@ -1234,7 +1255,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--dtype",
         type=str,
-        choices=["auto", "fp8_w8a8", "int8_w8a16", "int4_w4a16"],
+        choices=["auto", "fp8_w8a8", "int8_w8a8", "int8_w8a16", "int4_w4a16"],
         default="auto",
     )
     parser.add_argument("--use-deep-gemm", action="store_true")

@@ -65,6 +65,12 @@ def _is_sm80() -> bool:
 
 
 @lru_cache(maxsize=1)
+def _is_sm86() -> bool:
+    """True on sm_86 (RTX 3090/A6000/etc.): selects the sm_86 tuning table."""
+    return current_platform.get_device_capability() == (8, 6)
+
+
+@lru_cache(maxsize=1)
 def _is_sm90() -> bool:
     """True on sm_90 (H100/H200/H20): selects the sm_90 tuning table."""
     return current_platform.get_device_capability() == (9, 0)
@@ -615,6 +621,51 @@ def _select_sm100_config(
     return 64, 1, 2
 
 
+def _select_sm86_config(
+    base_programs: int, use_prefill_config: bool, is_fp8: bool
+) -> tuple[int, int, int]:
+    """(block_n, target_splits, num_warps) tuned on sm_86 (RTX 3090) for BF16
+    K/V with Qwen3.8-Flash-Next's selection width (2051). Decode-sized batches
+    prefer 8 warps and fewer split-K programs than the GB300 default table;
+    large prefill batches keep one split with 8 warps. FP8 remains on the
+    default table (not measured on sm_86)."""
+    if is_fp8:
+        if base_programs > 2048:
+            return (32, 1, 1) if use_prefill_config else (64, 1, 2)
+        if base_programs <= 24:
+            return 32, 64, 4
+        if base_programs <= 32:
+            return 32, 16, 1
+        if base_programs <= 64:
+            return 32, 8, 1
+        if base_programs <= 128:
+            return 32, 4, 1
+        if base_programs <= 256:
+            return 32, 8, 1
+        if base_programs <= 512:
+            return 64, 4, 2
+        return 64, 1, 2
+    if base_programs <= 2:
+        return 64, 33, 8
+    if base_programs <= 4:
+        return 32, 32, 8
+    if base_programs <= 8:
+        return 32, 16, 8
+    if base_programs <= 16:
+        return 32, 8, 8
+    if base_programs <= 32:
+        return 32, 4, 8
+    if base_programs <= 64:
+        return 32, 2, 4
+    if base_programs <= 256:
+        return 32, 1, 8
+    if base_programs <= 512:
+        return 64, 2, 8
+    if base_programs <= 1024:
+        return 64, 1, 8
+    return 32, 1, 8
+
+
 def _select_config(
     num_rows: int,
     num_kv_heads: int,
@@ -632,7 +683,11 @@ def _select_config(
     _select_sm100_config.
     """
     base_programs = num_rows * num_kv_heads
-    if _is_sm120():
+    if _is_sm86():
+        BLOCK_N, target_splits, num_warps = _select_sm86_config(
+            base_programs, use_prefill_config, is_fp8
+        )
+    elif _is_sm120():
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
             base_programs, use_prefill_config, is_fp8
         )

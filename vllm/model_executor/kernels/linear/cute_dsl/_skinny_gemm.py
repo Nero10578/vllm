@@ -226,7 +226,8 @@ class CuteSkinnyGemm:
         )
         smem = cutlass.utils.SmemAllocator()
         partials = smem.allocate_tensor(cutlass.Float32, smem_layout, byte_alignment=16)
-        with cute.arch.elect_one():
+        # Lane 0 of each warp writes its partial; `elect_one` requires SM90+.
+        if tidx % cute.arch.WARP_SIZE == 0:
             for mi in cutlass.range_constexpr(num_rows):
                 for ni in cutlass.range_constexpr(outputs_per_block):
                     partials[mi, ni, warp_idx] = acc[mi, ni]
