@@ -14,6 +14,7 @@ use llm_multimodal::{ModelMetadata, ModelProcessorSpec, ModelRegistry};
 
 mod hy_v4_vl;
 mod inkling2;
+mod mimo_v2;
 mod muse_spark;
 mod step3_vl;
 
@@ -24,6 +25,7 @@ static SPECS: &[&dyn ModelProcessorSpec] = &[
     &muse_spark::MuseSparkSpec,   // MuseSpark (image + video + audio)
     &hy_v4_vl::Hy4VLSpec,         // HY4-VL (image + video)
     &inkling2::Inkling2Spec,      // Inkling2 (image)
+    &mimo_v2::MiMoV2VisionSpec,   // MiMo-V2 Omni (image)
 ];
 
 /// `(model_type, target model_type)` pairs for checkpoints that reuse another

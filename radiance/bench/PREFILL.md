@@ -548,14 +548,16 @@ Prefill is untouched by the extra hidden-state capture: 32.8k 3657 vs 3690 tok/s
 Three separate things break image requests on this model; all three are
 configuration, not the model:
 
-1. **The Rust frontend cannot serve images for `model_type: mimo_v2`.** It has no
-   multimodal processor spec registered, logs `multimodal model spec is not
-   registered; disabling image/video support for this model`
-   (`rust/src/chat/src/multimodal.rs:573`) and then rejects any image part with
-   `unsupported multimodal content: image_url`. `VLLM_USE_RUST_FRONTEND=0` (the
-   Python frontend) drives the model's own `mimo_v2_omni` processor and Qwen2.5-VL
-   vision tower and works; it measured the same prefill (3688-3720 tok/s @32k)
-   and decode as the Rust frontend.
+1. **The Rust frontend had no multimodal processor spec for `model_type: mimo_v2`.**
+   It logged `multimodal model spec is not registered; disabling image/video
+   support` and rejected image parts with `unsupported multimodal content:
+   image_url`. Fixed by adding `rust/src/chat/src/multimodal/models/mimo_v2.rs`
+   (same path as the model's own `mimo_v2_omni.py` processor): ImageNet
+   normalization on the 0..255 scale, bilinear resize, patch 16 / merge 2 /
+   temporal 2, pixel budget from `processor_config.image_{min,max}_pixels`, and
+   `pixel_values` (`[patches, 1536]`) + `image_grid_thw` + `patches_per_image`
+   wire fields. `VLLM_USE_RUST_FRONTEND=0` (Python frontend) works too and was
+   used to cross-check the answers, but the Rust frontend is the fast path.
 
 2. **KV offload inflates the encoder budget 14x.** `kv_role: kv_both` makes the
    engine a KV consumer, and `vllm/config/vllm.py:3114` then force-enables
