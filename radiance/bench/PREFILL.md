@@ -540,3 +540,36 @@ Prefill is untouched by the extra hidden-state capture: 32.8k 3657 vs 3690 tok/s
   uses `usage.completion_tokens` instead.
 * num_speculative_tokens=7 was kept as the shipped value (8 and 9 measured within
   +4% of it single-stream and identical at conc 16).
+
+---
+
+# MiMo-V2.6 images: frontend + encoder-budget traps
+
+Three separate things break image requests on this model; all three are
+configuration, not the model:
+
+1. **The Rust frontend cannot serve images for `model_type: mimo_v2`.** It has no
+   multimodal processor spec registered, logs `multimodal model spec is not
+   registered; disabling image/video support for this model`
+   (`rust/src/chat/src/multimodal.rs:573`) and then rejects any image part with
+   `unsupported multimodal content: image_url`. `VLLM_USE_RUST_FRONTEND=0` (the
+   Python frontend) drives the model's own `mimo_v2_omni` processor and Qwen2.5-VL
+   vision tower and works; it measured the same prefill (3688-3720 tok/s @32k)
+   and decode as the Rust frontend.
+
+2. **KV offload inflates the encoder budget 14x.** `kv_role: kv_both` makes the
+   engine a KV consumer, and `vllm/config/vllm.py:3114` then force-enables
+   `enable_mm_embeds`. A bare `"video": 0` in `--limit-mm-per-prompt` carries
+   `allow_embeds: true` by default, so video becomes an *embedding-only
+   modality* and `compute_mm_encoder_budget` sizes the encoder cache from video's
+   max tokens (114688) instead of the image's 8192. Startup then profiles 14
+   max-size image items through the vision tower (~1.09 GiB) and OOMs even with
+   an 8 GB KV cache. Fix: `{"video": {"count": 0, "allow_embeds": false},
+   "audio": {"count": 0, "allow_embeds": false}}`. `--encoder-cache-size` alone
+   does not help: the budget is `max(requested, max_tokens_per_mm_item)`.
+
+3. **Flat single-colour inputs read oddly** (a 256x256 pure red PNG was called
+   "black"). Not a pipeline bug: the vision tower output matches the
+   checkpoint's own HF `MiMoVisionTransformer` (absmean 0.2138 in bf16 vs 0.2175
+   fp32) and real images are described accurately (the MiMo architecture diagram,
+   a chart's title, "a white square is centered on a solid red background").
