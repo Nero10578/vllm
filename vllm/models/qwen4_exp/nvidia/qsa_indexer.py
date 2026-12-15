@@ -14,6 +14,7 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
+from vllm.platforms import current_platform
 
 from ..common.qsa_indexer import (
     QSACompressedKeyCache,
@@ -460,7 +461,11 @@ class QSAIndexer(nn.Module):
         # improving KV-cache locality in the sparse attention kernel. Only do
         # it when a prefill chunk is present and large enough to amortize the
         # sort.
-        if num_decode_tokens < num_tokens and num_tokens >= 64:
+        if (
+            current_platform.is_device_capability(86)
+            and num_decode_tokens < num_tokens
+            and num_tokens >= 64
+        ):
             block_indices = torch.sort(
                 block_indices, dim=1, descending=True
             ).values
