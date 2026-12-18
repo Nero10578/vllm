@@ -375,6 +375,19 @@ QWEN4_EXP_SM86_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         4: SkinnyGemmConfig(4, 64, 1, k_unroll=4, vector_width=4, static_k=2560),
         8: SkinnyGemmConfig(8, 32, 2, k_unroll=2, vector_width=8, static_k=2560),
     },
+    # LM head, TP=4 local shard.
+    (62080, 2560): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=1, vector_width=8, static_k=2560),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=2, vector_width=8, static_k=2560),
+        8: SkinnyGemmConfig(8, 64, 2, k_unroll=2, vector_width=8, static_k=2560),
+    },
+    # Final HC down projection, replicated.
+    (320, 10240): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4, static_k=10240),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, vector_width=4, static_k=10240),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=2, vector_width=4, static_k=10240),
+    },
     # PLE fused key/value projection (replicated).
     (12800, 2560): {
         1: SkinnyGemmConfig(1, 32, 1, k_unroll=4, vector_width=4, static_k=2560),
@@ -391,12 +404,20 @@ QWEN4_EXP_SM86_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
         2: SkinnyGemmConfig(2, 128, 1, k_unroll=1, vector_width=4, static_k=2560),
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=1, vector_width=4, static_k=2560),
     },
-    # GDN fused B/A projection (local N=12).
+    # GDN fused B/A projection, TP=8 (local N=12).
     (12, 2560): {
         1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=2, static_k=2560),
         2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, vector_width=2, static_k=2560),
         4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
         8: SkinnyGemmConfig(8, 128, 1, k_unroll=1, vector_width=4, static_k=2560),
+        16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+    },
+    # GDN fused B/A projection, TP=4 (local N=24).
+    (24, 2560): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=2, static_k=2560),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=2, static_k=2560),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=1, vector_width=4, static_k=2560),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=2, static_k=2560),
         16: SkinnyGemmConfig(16, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
     },
     # Shared-expert gate (N=1).

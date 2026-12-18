@@ -134,6 +134,11 @@ class FlashInferPcieIpcAllReduce:
         self.hidden_dim = int(hidden_dim)
         self.dtype = dtype
         max_batch = max(capture_batches[-1], int(max_tokens or 0))
+        if self.world_size == 4:
+            # FlashInfer's world_size=4 autotuner deadlocks profiling the
+            # 2048-batch bucket. Larger prefill all-reduces also fall back to
+            # PYNCCL: the untuned seed is slower than NCCL at 4096 tokens.
+            max_batch = min(max_batch, 1024)
         # Cover the eager prefill range with a power-of-two bucket ladder so
         # tuned configurations are reused for arbitrary chunk sizes.
         buckets = set(capture_batches)
@@ -143,6 +148,7 @@ class FlashInferPcieIpcAllReduce:
             buckets.add(bucket)
         buckets.add(max_batch)
         batches = tuple(sorted(buckets))
+        tune_batches = batches
         max_numel = max_batch * self.hidden_dim
         if max_numel % 8 != 0:
             max_numel += 8 - (max_numel % 8)
@@ -150,7 +156,7 @@ class FlashInferPcieIpcAllReduce:
             group=self.group,
             max_numel=max_numel,
             dtype=dtype,
-            tune_batches=batches,
+            tune_batches=tune_batches,
             tune_cache=str(tune_cache),
         )
         self.workspace = workspace
